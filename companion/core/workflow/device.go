@@ -183,10 +183,11 @@ func assertStockRowsUntouched(before, after []PluginInfoRow) error {
 }
 
 type xmlProfileHint struct {
-	profile   ztecfg.DeviceProfile
-	rawValue  string
-	matched   bool
-	ambiguous bool
+	profile      ztecfg.DeviceProfile
+	rawValue     string
+	matched      bool
+	ambiguous    bool
+	unregistered string
 }
 
 func isSharedDevInfoHint(matched ztecfg.DeviceProfile, val, containerKey string) bool {
@@ -206,6 +207,8 @@ func isSharedDevInfoHint(matched ztecfg.DeviceProfile, val, containerKey string)
 
 func matchDevInfoFields(fields map[string]string, containerKey string) xmlProfileHint {
 	var fallback xmlProfileHint
+	unregistered := ""
+	unregExplicitBoard := false
 	for _, name := range []string{"ModelName", "ProductClass", "HostName"} {
 		val := strings.TrimSpace(fields[name])
 		if val == "" {
@@ -213,6 +216,14 @@ func matchDevInfoFields(fields map[string]string, containerKey string) xmlProfil
 		}
 		matched, ok := ztecfg.ProfileByBoardOrModel(val, "")
 		if !ok {
+			if ztecfg.HasExplicitBoardCode(val) {
+				if !unregExplicitBoard {
+					unregistered = val
+					unregExplicitBoard = true
+				}
+			} else if unregistered == "" && ztecfg.HasModelIdentifier(val) {
+				unregistered = val
+			}
 			continue
 		}
 		if containerKey != "" && !matched.AcceptsKey(containerKey) {
@@ -224,6 +235,12 @@ func matchDevInfoFields(fields map[string]string, containerKey string) xmlProfil
 		if !fallback.matched {
 			fallback = xmlProfileHint{profile: matched, rawValue: val, matched: true, ambiguous: true}
 		}
+	}
+	if unregExplicitBoard {
+		return xmlProfileHint{unregistered: unregistered}
+	}
+	if !fallback.matched && unregistered != "" {
+		fallback.unregistered = unregistered
 	}
 	return fallback
 }
@@ -286,6 +303,9 @@ func probeTransportProfile(ctx context.Context, tr Transport, liveBT string) (zt
 			if hint.matched && (!boardOK || hint.profile.AcceptsBoardType(bt)) {
 				return hint.profile, true
 			}
+			if boardOK && isSharedBoardType(bt) && !hint.matched && hint.unregistered != "" && ztecfg.HasExplicitBoardCode(hint.unregistered) {
+				return ztecfg.DeviceProfile{}, false
+			}
 		}
 	}
 	return boardMatched, boardOK
@@ -317,6 +337,9 @@ func ResolveContainerProfile(manifestProfileID string, c *ztecfg.Container) (pro
 		if mp, found := ztecfg.ProfileByID(manifestProfileID); found && mp.AcceptsKey(c.Key) {
 			return mp, true, false
 		}
+	}
+	if hint.unregistered != "" {
+		return ztecfg.DeviceProfile{}, false, false
 	}
 	if matched, found := ztecfg.ProfileByKey(c.Key); found {
 		return matched, true, true

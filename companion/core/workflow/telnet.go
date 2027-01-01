@@ -60,8 +60,12 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 	if tr, sshErr := deps.openSSH(ctx, req); sshErr == nil && tr != nil {
 		if isAutoProfileID(req.ProfileID) {
 			if btOut, _, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
-				if matched, ok := probeTransportProfile(ctx, tr, strings.TrimSpace(btOut)); ok {
+				bt := strings.TrimSpace(btOut)
+				if matched, ok := probeTransportProfile(ctx, tr, bt); ok {
 					profile = matched
+				} else if bt != "" && ztecfg.HasModelIdentifier(bt) {
+					_ = tr.Close()
+					return nil, fmt.Errorf("workflow: 当前设备底板 %q 暂未登记适配，自动识别已中止切换 Telnet；如确认同平台并愿自担风险尝试，请手动指定固定机型档案", bt)
 				}
 			}
 		}
@@ -90,8 +94,12 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 					btOut, _, btCode, btErr = tr.Run(ctx, "cat /proc/capability/boardtype")
 				}
 				if btErr == nil && btCode == 0 {
-					if matched, ok := probeTransportProfile(ctx, tr, strings.TrimSpace(btOut)); ok {
+					bt := strings.TrimSpace(btOut)
+					if matched, ok := probeTransportProfile(ctx, tr, bt); ok {
 						profile = matched
+					} else if bt != "" && ztecfg.HasModelIdentifier(bt) {
+						_ = tr.Close()
+						return nil, fmt.Errorf("workflow: 当前设备底板 %q 暂未登记适配，自动识别已中止切换 Telnet；如确认同平台并愿自担风险尝试，请手动指定固定机型档案", bt)
 					}
 				}
 			}

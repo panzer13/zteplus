@@ -77,6 +77,26 @@ func (c *Cgroup) Create(limitMB int) error {
 	return nil
 }
 
+// EnableHierarchy sets memory.use_hierarchy=1 on this cgroup so child plugin
+// cgroups account against this parent's memory.limit_in_bytes ceiling.
+// Best-effort: kernels where the root already enforces hierarchy or where child
+// groups already exist may ignore or reject writes with EBUSY.
+func (c *Cgroup) EnableHierarchy() error {
+	if c == nil || c.Root == "" {
+		return nil
+	}
+	p := filepath.Join(c.Root, "memory.use_hierarchy")
+	if !c.AllowTempDir {
+		if err := verifyCgroupMemoryMount(c.Root); err != nil {
+			return fmt.Errorf("cgroup: %w", err)
+		}
+		if err := requireExistingControlFile(p); err != nil {
+			return fmt.Errorf("cgroup: %w", err)
+		}
+	}
+	return writeSys(p, "1")
+}
+
 // Attach adds pid to the group. It never touches zteplus's own PID.
 // In production mode (!AllowTempDir), it verifies the cgroup v1 memory mount
 // and requires cgroup.procs to already exist so it never creates a plain file.
@@ -154,8 +174,8 @@ func (c *Cgroup) Remove() error {
 	if c.AllowTempDir {
 		for _, name := range []string{
 			"cgroup.procs", "tasks", "memory.limit_in_bytes",
-			"memory.memsw.limit_in_bytes", "memory.usage_in_bytes",
-			"memory.max_usage_in_bytes", "memory.oom_control",
+			"memory.memsw.limit_in_bytes", "memory.use_hierarchy",
+			"memory.usage_in_bytes", "memory.max_usage_in_bytes", "memory.oom_control",
 		} {
 			_ = os.Remove(filepath.Join(c.Root, name))
 		}

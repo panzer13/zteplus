@@ -1299,7 +1299,8 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if current != nil && review == nil {
 		existingBackupDir, existingBackupAt, hasBackup = filepath.Dir(current.ConfigBinPath), current.CreatedAt, true
 	}
-	if autoBackup && !hasBackup && review == nil {
+	skipUnregisteredAutoBackup := !pinned && res.Unregistered && ztecfg.HasExplicitBoardCode(res.Model)
+	if autoBackup && !hasBackup && review == nil && !skipUnregisteredAutoBackup {
 		EnsureDataDirNotice(effectiveWD)
 		autoTitle := "首次连接自动备份路由器配置"
 		if res.ZTEPlus.Installed || res.ZTEPlus.ConsoleOpen || res.SSH.Open {
@@ -1308,6 +1309,22 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, autoTitle, host, workflow.LevelInfo, 92)
 		bk, bkErr := workflow.BackupStock(r.Context(), backupReq, s.deps, emit)
 		if bkErr != nil {
+			var unregErr *workflow.UnregisteredDeviceError
+			if errors.As(bkErr, &unregErr) && !pinned && res != nil {
+				detectedProfileID = ""
+				res.ProfileID = ""
+				res.SupportTier = ""
+				if res.Model == "" && unregErr.Model != "" {
+					res.Model = unregErr.Model
+				}
+				if !res.Unregistered {
+					res.Unregistered = true
+					if observed := firstNonEmpty(unregErr.Model, res.Model); observed != "" {
+						res.Warnings = append(res.Warnings,
+							fmt.Sprintf("当前设备型号「%s」暂未登记适配，自动识别未套用其他机型档案；可导出脱敏排障报告提交适配，或由熟悉硬件的玩家在高级选项手动指定同平台档案并自行承担风险尝试", observed))
+					}
+				}
+			}
 			workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, "自动备份未完成（可稍后手动备份）", workflow.Redact(bkErr.Error()), workflow.LevelWarn, 98)
 		} else if bk != nil {
 			autoBackupRes = bk
@@ -1487,6 +1504,13 @@ func (s *server) handlePluginRescue(w http.ResponseWriter, r *http.Request) {
 		}
 		req.ProfileID = body.Profile
 	}
+	if body.Action != workflow.PluginStatus {
+		if err := s.unregisteredWriteError(r, req); err != nil {
+			opErr = err
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	res, err := workflow.RescueSelection(r.Context(), req, s.deps, body.Action, body.ID, body.ETag, emit)
 	if err != nil {
 		opErr = err
@@ -1515,7 +1539,13 @@ func (s *server) handlePanelPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { done(opErr) }()
-	res, err := workflow.ResetPanelPassword(r.Context(), s.requestFromConfig(), s.deps, workflow.ResetPanelPasswordOptions{
+	req := s.requestFromConfig()
+	if err := s.unregisteredWriteError(r, req); err != nil {
+		opErr = err
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := workflow.ResetPanelPassword(r.Context(), req, s.deps, workflow.ResetPanelPasswordOptions{
 		NewPassword: body.NewPassword,
 		Clear:       body.Clear,
 	}, emit)
@@ -2046,6 +2076,25 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 			matchedProfile = cfg.ProfileID
 		} else if matched, ok := ztecfg.ProfileByBoardOrModel(inspectModelHint(res), boardTypeFromInspect(res)); ok {
 			matchedProfile = matched.ID
+		} else if cfg.ProfileID != "" && res.Unregistered && res.ProfileID == "" && !ztecfg.HasExplicitBoardCode(res.Model) {
+			prev := s.getLastInspect()
+			if prof, ok := ztecfg.ProfileByID(cfg.ProfileID); ok && prev != nil && !prev.Unregistered && !res.SSH.HostKeyChanged &&
+				strings.EqualFold(prev.Host, res.Host) &&
+				strings.EqualFold(prev.ProfileID, prof.ID) &&
+				strings.TrimSpace(prev.Serial) == strings.TrimSpace(res.Serial) &&
+				strings.EqualFold(strings.TrimSpace(prev.Firmware), strings.TrimSpace(res.Firmware)) &&
+				(strings.EqualFold(strings.TrimSpace(prev.Model), strings.TrimSpace(res.Model)) || (strings.TrimSpace(res.Model) == "" && strings.EqualFold(strings.TrimSpace(prev.Model), strings.TrimSpace(prof.DisplayName)))) {
+				var prevBackup *BackupEntry
+				if strings.TrimSpace(res.Serial) != "" || res.SSH.Authenticated {
+					prevBackup, _ = backupForInspection(req, cfg.ProfileID, res.Firmware, res)
+				} else {
+					prevBackup, _ = verifiedBackup(req.WorkDir, req.HostOrDefault(), cfg.ProfileID, strings.TrimSpace(res.Firmware))
+				}
+				if prevBackup != nil {
+					matchedProfile = prof.ID
+					workflow.ReconcileInspectProfile(res, prof)
+				}
+			}
 		}
 		current, previous := backupForInspection(req, matchedProfile, res.Firmware, res)
 		s.autoClearCompletedChange(res)
@@ -2054,7 +2103,7 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 		// local backup on disk: it can predate a full restore or reinstall and
 		// contradict the live router probe.
 	}
-	if res != nil && !cfg.ProfilePinned && res.ProfileID != "" {
+	if res != nil && !cfg.ProfilePinned && (res.ProfileID != "" || res.Unregistered) {
 		s.mu.Lock()
 		if !s.cfg.ProfilePinned {
 			s.cfg.ProfileID = res.ProfileID
@@ -2074,6 +2123,11 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
+	if err := s.unregisteredAutoError(req); err != nil {
+		opErr = err
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	EnsureDataDirNotice(req.WorkDir)
 	res, err := workflow.BackupStock(r.Context(), req, s.deps, emit)
 	if err != nil {
@@ -2094,6 +2148,47 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
+}
+
+func (s *server) unregisteredAutoError(req workflow.Request) error {
+	if strings.TrimSpace(req.ProfileID) != "" {
+		return nil
+	}
+	ins := s.getLastInspect()
+	if ins == nil || !ins.Unregistered || ins.ProfileID != "" {
+		return nil
+	}
+	if !strings.EqualFold(ins.Host, req.HostOrDefault()) {
+		return nil
+	}
+	if label := strings.TrimSpace(ins.Model); label != "" {
+		return fmt.Errorf("当前设备型号「%s」暂未登记适配，自动识别模式已拦截操作；如确认同平台并愿自担风险尝试，请在「高级选项 → 路由器机型档案」手动指定固定机型", label)
+	}
+	return errors.New("当前设备暂未登记适配，自动识别模式已拦截操作；如确认同平台并愿自担风险尝试，请在「高级选项 → 路由器机型档案」手动指定固定机型")
+}
+
+func (s *server) unregisteredWriteError(r *http.Request, req workflow.Request) error {
+	if err := s.unregisteredAutoError(req); err != nil {
+		return err
+	}
+	if strings.TrimSpace(req.ProfileID) == "" {
+		return nil
+	}
+	ins := s.getLastInspect()
+	if ins == nil || !ins.Unregistered || !strings.EqualFold(ins.Host, req.HostOrDefault()) {
+		return nil
+	}
+	if r == nil || strings.TrimSpace(r.Header.Get("X-ZTEPlus-Force-Try")) != "1" {
+		return errors.New("当前为未登记机型强行套用模式，执行写入前请先勾选并确认风险免责声明")
+	}
+	return nil
+}
+
+func (s *server) beginChangeError(r *http.Request, req workflow.Request, action string) error {
+	if err := s.unregisteredWriteError(r, req); err != nil {
+		return err
+	}
+	return beginChangeError(req, action)
 }
 
 func beginChangeError(req workflow.Request, action string) error {
@@ -2129,9 +2224,9 @@ func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
-	receipt, ok := s.beginChange(w, req, action)
+	receipt, ok := s.beginChangeForRequest(w, r, req, action)
 	if !ok {
-		opErr = beginChangeError(req, action)
+		opErr = s.beginChangeError(r, req, action)
 		return
 	}
 	EnsureDataDirNotice(req.WorkDir)
@@ -2179,9 +2274,9 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
-	receipt, ok := s.beginChange(w, req, "ssh")
+	receipt, ok := s.beginChangeForRequest(w, r, req, "ssh")
 	if !ok {
-		opErr = beginChangeError(req, "ssh")
+		opErr = s.beginChangeError(r, req, "ssh")
 		return
 	}
 	if body.ResetHostKey || body.TrustNewHostKey {
@@ -2240,9 +2335,9 @@ func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
-	receipt, ok := s.beginChange(w, req, "upgrade-lock")
+	receipt, ok := s.beginChangeForRequest(w, r, req, "upgrade-lock")
 	if !ok {
-		opErr = beginChangeError(req, "upgrade-lock")
+		opErr = s.beginChangeError(r, req, "upgrade-lock")
 		return
 	}
 	res, err := workflow.LockUpgradeSwitches(r.Context(), req, s.deps, emit)
@@ -2285,9 +2380,9 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 		allowFresh = *body.AllowFreshBackup
 	}
 	req := s.requestFromConfig()
-	receipt, ok := s.beginChange(w, req, "authorize")
+	receipt, ok := s.beginChangeForRequest(w, r, req, "authorize")
 	if !ok {
-		opErr = beginChangeError(req, "authorize")
+		opErr = s.beginChangeError(r, req, "authorize")
 		return
 	}
 	res, err := workflow.AuthorizeStockTuning(r.Context(), req, s.deps, workflow.AuthorizeStockTuningOptions{
@@ -2333,9 +2428,9 @@ func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Reques
 	req := s.requestFromConfig()
 	var receipt string
 	if !dryRun {
-		receipt, ok = s.beginChange(w, req, "rollback")
+		receipt, ok = s.beginChangeForRequest(w, r, req, "rollback")
 		if !ok {
-			opErr = beginChangeError(req, "rollback")
+			opErr = s.beginChangeError(r, req, "rollback")
 			return
 		}
 	}
@@ -2415,9 +2510,9 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
-	receipt, ok := s.beginChange(w, req, "install")
+	receipt, ok := s.beginChangeForRequest(w, r, req, "install")
 	if !ok {
-		opErr = beginChangeError(req, "install")
+		opErr = s.beginChangeError(r, req, "install")
 		return
 	}
 	if body.ResetHostKey || body.TrustNewHostKey {
@@ -2516,9 +2611,9 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, opErr)
 		return
 	}
-	receipt, ok := s.beginChange(w, req, "restore-"+string(opts.Tier))
+	receipt, ok := s.beginChangeForRequest(w, r, req, "restore-"+string(opts.Tier))
 	if !ok {
-		opErr = beginChangeError(req, "restore-"+string(opts.Tier))
+		opErr = s.beginChangeError(r, req, "restore-"+string(opts.Tier))
 		return
 	}
 	res, err := workflow.RestoreStock(r.Context(), req, s.deps, opts, emit)

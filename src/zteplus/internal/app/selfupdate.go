@@ -49,6 +49,8 @@ const (
 	defaultUpdateAutoConfirm = 35 * time.Second
 	defaultUpdateCheckDelay  = 2 * time.Minute
 	defaultUpdateCheckPeriod = 24 * time.Hour
+	defaultAutoUpdateTick    = 10 * time.Minute
+	autoUpdateWindowDuration = time.Hour
 	maxUpdateRedirects       = 3
 	updateTmpfsHeadroomBytes = 4 << 20 // 4 MiB tmpfs headroom
 	// The runtime tmpfs cap (32/96/128 MiB; 64 MiB on older init.sh) is self-imposed by init.sh. When an
@@ -2820,6 +2822,28 @@ func (a *App) cleanupPendingUpdateToken(token string, now time.Time) {
 	}
 }
 
+func (a *App) discardPendingUpdateToken(token string) {
+	if strings.TrimSpace(token) == "" {
+		return
+	}
+	a.updateMu.Lock()
+	var stalePkg, staleBin string
+	if p := a.updatePending; p != nil && p.token == token {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		stalePkg, staleBin = p.pkgPath, p.binPath
+		a.updatePending = nil
+	}
+	a.updateMu.Unlock()
+	if stalePkg != "" {
+		_ = os.Remove(stalePkg)
+	}
+	if staleBin != "" {
+		_ = os.Remove(staleBin)
+	}
+}
+
 func validateUpdateBinary(path string) (string, int64, error) {
 	st, ok := regularFile(path)
 	if !ok || st.Size() <= 0 || st.Size() > maxSelfUpdateBinary {
@@ -2989,11 +3013,18 @@ func runUpdateBinaryVersion(ctx context.Context, binPath string) (string, string
 	return parseUpdateBinaryVersion(out.String())
 }
 
-func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest) (outcomeValue server.UpdatePreview, outcomeErr error) {
+func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest) (server.UpdatePreview, error) {
+	return a.previewUpdate(ctx, req, false)
+}
+
+func (a *App) previewUpdate(ctx context.Context, req server.UpdatePreviewRequest, rejectIfPending bool) (outcomeValue server.UpdatePreview, outcomeErr error) {
 	defer func() { a.recordOutcome("ota.preview", outcomeErr) }()
 	cfg := a.store.Get()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdatePreview{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	release, ok := a.TryPackageWork()
 	if !ok {
 		return server.UpdatePreview{}, errPackageBusy
@@ -3001,6 +3032,14 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 	defer release()
 	now := time.Now()
 	a.cleanupPendingUpdate(now)
+	if rejectIfPending {
+		a.updateMu.Lock()
+		hasPending := a.updatePending != nil
+		a.updateMu.Unlock()
+		if hasPending {
+			return server.UpdatePreview{}, errors.New("当前存在手动更新预览，跳过自动升级")
+		}
+	}
 	tmpDir := filepath.Join(cfg.RuntimeDir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return server.UpdatePreview{}, err
@@ -3333,6 +3372,10 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 		cleanupAfter = ttl + 20*time.Millisecond
 	}
 	a.updateMu.Lock()
+	if rejectIfPending && a.updatePending != nil {
+		a.updateMu.Unlock()
+		return server.UpdatePreview{}, errors.New("当前存在手动更新预览，跳过自动升级")
+	}
 	oldPending := a.updatePending
 	if oldPending != nil && oldPending.timer != nil {
 		oldPending.timer.Stop()
@@ -3372,7 +3415,11 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 	return preview, nil
 }
 
-func (a *App) ApplyUpdate(ctx context.Context, confirm string) (outcomeValue server.UpdateResult, outcomeErr error) {
+func (a *App) ApplyUpdate(ctx context.Context, confirm string) (server.UpdateResult, error) {
+	return a.applyUpdate(ctx, confirm, false)
+}
+
+func (a *App) applyUpdate(ctx context.Context, confirm string, unattended bool) (outcomeValue server.UpdateResult, outcomeErr error) {
 	finishEvent := a.beginOperation("ota.apply", "update")
 	defer func() { finishEvent(outcomeErr) }()
 	unlockMaintenance, lockErr := a.beginPackageMaintenance()
@@ -3382,6 +3429,9 @@ func (a *App) ApplyUpdate(ctx context.Context, confirm string) (outcomeValue ser
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	release, ok := a.TryPackageWork()
 	if !ok {
 		return server.UpdateResult{}, errPackageBusy
@@ -3420,6 +3470,9 @@ func (a *App) ApplyUpdate(ctx context.Context, confirm string) (outcomeValue ser
 		return server.UpdateResult{}, errors.New("预览已失效，请重新校验升级包")
 	}
 	cfg := a.store.Get()
+	if unattended && !cfg.Update.AutoUpdateOrDefault() {
+		return server.UpdateResult{}, errors.New("自动升级已关闭，已取消安装")
+	}
 	if a.isDirectELFMode() {
 		return a.applyUpdateDirectELFLocked(ctx, cfg, p, now)
 	}
@@ -3461,6 +3514,9 @@ func (a *App) ApplyUpdate(ctx context.Context, confirm string) (outcomeValue ser
 		plan = planCompressedUpdateSpace(free, floor, p.size, oldSize, 0, oldExists)
 	}
 	if plan.mode == "in_place" {
+		if unattended {
+			return server.UpdateResult{}, errors.New("闪存余量不足以保留回退备份，跳过自动升级（可在面板手动升级）")
+		}
 		return a.applyUpdateInPlaceLocked(cfg, p, now, pkgPath, shaPath, oldPkgBytes, oldSHABytes, oldSHAErr, oldState, floor)
 	}
 	if plan.mode == "insufficient" {
@@ -3861,6 +3917,9 @@ func (a *App) ConfirmUpdate(ctx context.Context) (outcomeValue server.UpdateResu
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
 	state, exists, err := a.readUpdateStateDisk()
@@ -3912,6 +3971,9 @@ func (a *App) rollbackUpdate(ctx context.Context, reason string, expected *updat
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	a.pluginHost.mu.Lock()
 	defer a.pluginHost.mu.Unlock()
 	if expected != nil {
@@ -4264,6 +4326,9 @@ func (a *App) DeleteUpdateBackup(ctx context.Context) (server.UpdateResult, erro
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
 	state, exists, err := a.readUpdateState()
@@ -4327,10 +4392,14 @@ func (a *App) UpdateStatus() server.UpdateStatus {
 	out := server.UpdateStatus{
 		Version: currentReleaseVersion(), Build: buildStamp,
 		PackagePath: pkgPath, ManifestURL: cfg.Update.ManifestURL,
-		DefaultManifestURL: config.DefaultUpdateManifestURL,
-		OnlineEnabled:      cfg.Update.OnlineEnabledOrDefault(),
-		AutoCheck:          cfg.Update.AutoCheckOrDefault(),
-		PreferDirect:       cfg.Update.PreferDirectOrDefault(),
+		DefaultManifestURL:     config.DefaultUpdateManifestURL,
+		OnlineEnabled:          cfg.Update.OnlineEnabledOrDefault(),
+		AutoCheck:              cfg.Update.AutoCheckOrDefault(),
+		AutoUpdate:             cfg.Update.AutoUpdateOrDefault(),
+		AutoUpdateTime:         cfg.Update.EffectiveAutoUpdateTime(),
+		AutoUpdateIntervalDays: cfg.Update.EffectiveAutoUpdateIntervalDays(),
+		AutoUpdateWeekday:      cfg.Update.EffectiveAutoUpdateWeekday(),
+		PreferDirect:           cfg.Update.PreferDirectOrDefault(),
 	}
 	curInfo, hasCur := regularFile(out.PackagePath)
 	if hasCur {
@@ -4402,6 +4471,30 @@ func (a *App) UpdateSettings(_ context.Context, patch server.UpdateSettingsPatch
 			}
 		}
 	}
+	var normalizedAutoTime string
+	if patch.AutoUpdateTime != nil {
+		_, _, norm, err := config.ParseAutoUpdateTime(*patch.AutoUpdateTime)
+		if err != nil {
+			return server.UpdateStatus{}, err
+		}
+		normalizedAutoTime = norm
+	}
+	var normalizedAutoDays int
+	if patch.AutoUpdateIntervalDays != nil {
+		days, err := config.ValidateAutoUpdateIntervalDays(*patch.AutoUpdateIntervalDays)
+		if err != nil {
+			return server.UpdateStatus{}, err
+		}
+		normalizedAutoDays = days
+	}
+	var normalizedAutoWeekday int
+	if patch.AutoUpdateWeekday != nil {
+		wd, err := config.ValidateAutoUpdateWeekday(*patch.AutoUpdateWeekday)
+		if err != nil {
+			return server.UpdateStatus{}, err
+		}
+		normalizedAutoWeekday = wd
+	}
 	manifestChanged := false
 	if err := a.store.Update(func(c *config.Config) error {
 		if patch.OnlineEnabled != nil {
@@ -4410,6 +4503,7 @@ func (a *App) UpdateSettings(_ context.Context, patch server.UpdateSettingsPatch
 			if !v {
 				f := false
 				c.Update.AutoCheck = &f
+				c.Update.AutoUpdate = nil
 			}
 		}
 		if patch.AutoCheck != nil {
@@ -4419,6 +4513,39 @@ func (a *App) UpdateSettings(_ context.Context, patch server.UpdateSettingsPatch
 				t := true
 				c.Update.OnlineEnabled = &t
 			}
+			if !v {
+				c.Update.AutoUpdate = nil
+			}
+		}
+		if patch.AutoUpdate != nil {
+			if *patch.AutoUpdate {
+				c.Update.AutoUpdate = new(true)
+				if !c.Update.OnlineEnabledOrDefault() {
+					c.Update.OnlineEnabled = new(true)
+				}
+				if !c.Update.AutoCheckOrDefault() {
+					c.Update.AutoCheck = new(true)
+				}
+			} else {
+				c.Update.AutoUpdate = nil
+			}
+		}
+		if patch.AutoUpdateTime != nil {
+			if normalizedAutoTime == config.DefaultAutoUpdateTime {
+				c.Update.AutoUpdateTime = ""
+			} else {
+				c.Update.AutoUpdateTime = normalizedAutoTime
+			}
+		}
+		if patch.AutoUpdateIntervalDays != nil {
+			if normalizedAutoDays == config.DefaultAutoUpdateIntervalDays {
+				c.Update.AutoUpdateIntervalDays = 0
+			} else {
+				c.Update.AutoUpdateIntervalDays = normalizedAutoDays
+			}
+		}
+		if patch.AutoUpdateWeekday != nil {
+			c.Update.AutoUpdateWeekday = normalizedAutoWeekday
 		}
 		if patch.PreferDirect != nil {
 			v := *patch.PreferDirect
@@ -4453,7 +4580,188 @@ func (a *App) UpdateSettings(_ context.Context, patch server.UpdateSettingsPatch
 		a.updateLastCheckErr = ""
 		a.updateMu.Unlock()
 	}
+	if patch.AutoUpdate != nil || patch.AutoUpdateTime != nil || patch.AutoUpdateIntervalDays != nil || patch.AutoUpdateWeekday != nil {
+		a.updateMu.Lock()
+		a.autoUpdateLastWindow = ""
+		a.updateMu.Unlock()
+	}
 	return a.UpdateStatus(), nil
+}
+
+func autoUpdateDayMatches(start time.Time, intervalDays, weekday int) bool {
+	switch intervalDays {
+	case 0, 1:
+		return true
+	case 7:
+		if weekday < 0 || weekday > 6 {
+			weekday = int(time.Sunday)
+		}
+		return start.Weekday() == time.Weekday(weekday)
+	case 3:
+		y, mo, d := start.Date()
+		civilDay := time.Date(y, mo, d, 0, 0, 0, 0, time.UTC).Unix() / 86400
+		return civilDay%3 == 0
+	default:
+		return true
+	}
+}
+
+func autoUpdateWindowKey(now time.Time, hhmm string, intervalDays, weekday int) (string, bool) {
+	h, m, _, err := config.ParseAutoUpdateTime(hhmm)
+	if err != nil {
+		return "", false
+	}
+	loc := now.Location()
+	y, mo, d := now.Date()
+	for _, dayOffset := range []int{0, -1} {
+		start := time.Date(y, mo, d+dayOffset, h, m, 0, 0, loc)
+		if !now.Before(start) && now.Before(start.Add(autoUpdateWindowDuration)) {
+			if !autoUpdateDayMatches(start, intervalDays, weekday) {
+				return "", false
+			}
+			return start.Format("2006-01-02T15:04"), true
+		}
+	}
+	return "", false
+}
+
+func updateVersionMatchesRollback(state server.UpdateState, sha256Hex, version string) bool {
+	if strings.TrimSpace(state.LastRollbackReason) == "" || strings.TrimSpace(state.ConfirmedAt) != "" {
+		return false
+	}
+	if want := strings.TrimSpace(state.TargetSHA256); want != "" && strings.TrimSpace(sha256Hex) != "" {
+		if strings.EqualFold(want, strings.TrimSpace(sha256Hex)) {
+			return true
+		}
+	}
+	if want := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(state.TargetVersion)), "v"); want != "" && want != "未知版本" {
+		if got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(version)), "v"); got != "" && got == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) maybeRunAutoUpdate(ctx context.Context) {
+	if ctx.Err() != nil || a.UpdatePending() || a.safeMode.Load() {
+		return
+	}
+	cfg := a.store.Get()
+	if !cfg.Update.AutoUpdateOrDefault() {
+		return
+	}
+	if a.updatePublicKeyPath(cfg) != "" {
+		if a.log != nil {
+			a.log.Printf("update: auto-update skipped (custom public_key_path configured; only built-in official release key is eligible)")
+		}
+		return
+	}
+	if a.telemetryClockSuspect() {
+		return
+	}
+	windowKey, inWindow := autoUpdateWindowKey(a.now(), cfg.Update.EffectiveAutoUpdateTime(), cfg.Update.EffectiveAutoUpdateIntervalDays(), cfg.Update.EffectiveAutoUpdateWeekday())
+	if !inWindow {
+		return
+	}
+
+	a.updateMu.Lock()
+	if a.updateRestartHook == nil || a.autoUpdateRunning || a.autoUpdateLastWindow == windowKey || a.updatePending != nil {
+		a.updateMu.Unlock()
+		return
+	}
+	a.autoUpdateRunning = true
+	a.autoUpdateLastWindow = windowKey
+	a.updateMu.Unlock()
+	defer func() {
+		a.updateMu.Lock()
+		a.autoUpdateRunning = false
+		a.updateMu.Unlock()
+	}()
+
+	state, hasState, stateErr := a.readUpdateState()
+	if stateErr != nil || (hasState && state.Pending) {
+		return
+	}
+
+	checkCtx, checkCancel := context.WithTimeout(ctx, 25*time.Second)
+	check, err := a.CheckUpdate(checkCtx, "")
+	checkCancel()
+	if err != nil {
+		if a.log != nil && ctx.Err() == nil {
+			a.log.Printf("update: auto-update check failed: %v", err)
+		}
+		return
+	}
+	if !check.HasUpdate || check.Comparison <= 0 {
+		return
+	}
+	if hasState && updateVersionMatchesRollback(state, check.SHA256, check.LatestVersion) {
+		if a.log != nil {
+			a.log.Printf("update: auto-update skipped %s (previously rolled back: %s)", check.LatestVersion, state.LastRollbackReason)
+		}
+		return
+	}
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, 4*time.Minute)
+	preview, err := a.previewUpdate(dlCtx, server.UpdatePreviewRequest{Action: "fetch"}, true)
+	dlCancel()
+	if err != nil {
+		if a.log != nil && ctx.Err() == nil {
+			a.log.Printf("update: auto-update preview failed: %v", err)
+		}
+		return
+	}
+	if !preview.Signed {
+		a.discardPendingUpdateToken(preview.Confirm)
+		if a.log != nil {
+			a.log.Printf("update: auto-update rejected unsigned package %s (signature_state=%s)", preview.Version, preview.SignatureState)
+		}
+		return
+	}
+	if strings.TrimSpace(preview.Version) == "" || compareReleaseVersions(preview.Version, currentReleaseVersion()) <= 0 {
+		a.discardPendingUpdateToken(preview.Confirm)
+		return
+	}
+	if preview.CurrentPackageSHA != "" && strings.EqualFold(preview.PackageSHA256, preview.CurrentPackageSHA) {
+		a.discardPendingUpdateToken(preview.Confirm)
+		if a.log != nil {
+			a.log.Printf("update: auto-update skipped %s (package SHA-256 matches installed package)", preview.Version)
+		}
+		return
+	}
+	if hasState && updateVersionMatchesRollback(state, preview.PackageSHA256, preview.Version) {
+		a.discardPendingUpdateToken(preview.Confirm)
+		if a.log != nil {
+			a.log.Printf("update: auto-update skipped %s (package matches rolled-back release)", preview.Version)
+		}
+		return
+	}
+	if !a.store.Get().Update.AutoUpdateOrDefault() || ctx.Err() != nil {
+		a.discardPendingUpdateToken(preview.Confirm)
+		return
+	}
+
+	applyCtx, applyCancel := context.WithTimeout(ctx, 30*time.Second)
+	res, err := a.applyUpdate(applyCtx, preview.Confirm, true)
+	applyCancel()
+	if err != nil {
+		a.discardPendingUpdateToken(preview.Confirm)
+		if a.log != nil && ctx.Err() == nil {
+			a.log.Printf("update: auto-update apply failed: %v", err)
+		}
+		return
+	}
+	if res.Restart {
+		a.updateMu.Lock()
+		restartHook := a.updateRestartHook
+		a.updateMu.Unlock()
+		if restartHook != nil {
+			if a.log != nil {
+				a.log.Printf("update: auto-update staged %s; relaunching daemon", preview.Version)
+			}
+			restartHook()
+		}
+	}
 }
 
 func (a *App) maybeStartUpdateCheck(ctx context.Context) {
@@ -4464,6 +4772,10 @@ func (a *App) maybeStartUpdateCheck(ctx context.Context) {
 	period := a.opts.UpdateCheckInterval
 	if period <= 0 {
 		period = defaultUpdateCheckPeriod
+	}
+	autoTick := a.opts.AutoUpdateTickInterval
+	if autoTick <= 0 {
+		autoTick = defaultAutoUpdateTick
 	}
 	go func() {
 		timer := time.NewTimer(delay)
@@ -4488,14 +4800,19 @@ func (a *App) maybeStartUpdateCheck(ctx context.Context) {
 			}
 		}
 		runOnce()
+		a.maybeRunAutoUpdate(ctx)
 		tk := time.NewTicker(period)
 		defer tk.Stop()
+		autoTk := time.NewTicker(autoTick)
+		defer autoTk.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
 				runOnce()
+			case <-autoTk.C:
+				a.maybeRunAutoUpdate(ctx)
 			}
 		}
 	}()
@@ -4712,6 +5029,9 @@ func (a *App) autoConfirmUpdate(ctx context.Context, delay time.Duration) {
 	verified := state
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return
+	}
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
 	state, exists, err = a.readUpdateStateDisk()

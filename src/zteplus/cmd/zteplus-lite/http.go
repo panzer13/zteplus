@@ -79,13 +79,36 @@ func (a *App) StartAdblockScheduler() {
 	go a.adblockSchedulerLoop()
 }
 
+func (a *App) hasLiveAdblockFeed() bool {
+	if a.adblock == nil {
+		return false
+	}
+	rules, src, _ := a.adblock.Stats()
+	return rules > 0 && src == "ram:ads-live.txt"
+}
+
 func (a *App) adblockSchedulerLoop() {
 	defer a.wg.Done()
 	unit := a.adblockRefreshUnit
 	if unit <= 0 {
 		unit = time.Hour
 	}
+	bootDelay := 5 * time.Second
+	retryDelays := []time.Duration{
+		15 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
+		120 * time.Second,
+		300 * time.Second,
+	}
+	if unit < time.Minute {
+		bootDelay = unit
+		retryDelays = []time.Duration{unit, 2 * unit, 3 * unit}
+	}
 	lastRun := time.Now()
+	bootSynced := a.hasLiveAdblockFeed()
+	retryStep := 0
+	var nextRetryAt time.Time
 	var timer *time.Timer
 	stopTimer := func() {
 		if timer == nil {
@@ -106,8 +129,22 @@ func (a *App) adblockSchedulerLoop() {
 		wantAdblock := cfg.AdblockEnabled && cfg.AdblockURL != ""
 		var timerCh <-chan time.Time
 		if cfg.AdblockRefreshHours > 0 && wantAdblock {
+			if !bootSynced && a.hasLiveAdblockFeed() {
+				bootSynced = true
+				retryStep = 0
+				nextRetryAt = time.Time{}
+				lastRun = time.Now()
+			}
 			interval := time.Duration(cfg.AdblockRefreshHours) * unit
-			wait := interval - time.Since(lastRun)
+			var wait time.Duration
+			switch {
+			case !nextRetryAt.IsZero():
+				wait = time.Until(nextRetryAt)
+			case !bootSynced:
+				wait = bootDelay - time.Since(lastRun)
+			default:
+				wait = interval - time.Since(lastRun)
+			}
 			if wait < 0 {
 				wait = 0
 			}
@@ -116,18 +153,29 @@ func (a *App) adblockSchedulerLoop() {
 			timerCh = timer.C
 		} else {
 			stopTimer()
+			retryStep = 0
+			nextRetryAt = time.Time{}
 		}
 
 		select {
 		case <-a.stopCh:
 			return
 		case <-a.refreshWakeCh:
+			retryStep = 0
+			nextRetryAt = time.Time{}
 			continue
 		case <-timerCh:
 			timer = nil
 			cur := a.getConfig()
 			doAdblock := cur.AdblockEnabled && cur.AdblockURL != ""
 			if a.isStopping() || cur.AdblockRefreshHours <= 0 || !doAdblock {
+				continue
+			}
+			if !bootSynced && a.hasLiveAdblockFeed() {
+				bootSynced = true
+				retryStep = 0
+				nextRetryAt = time.Time{}
+				lastRun = time.Now()
 				continue
 			}
 			rctx, rcancel := a.stopContext(feedTimeout)
@@ -146,10 +194,28 @@ func (a *App) adblockSchedulerLoop() {
 				if !a.isStopping() {
 					logMsg("adblock auto-refresh failed: %v (keeping previous rules)", err)
 				}
+				if retryStep < len(retryDelays) {
+					delay := retryDelays[retryStep]
+					if interval := time.Duration(cur.AdblockRefreshHours) * unit; delay > interval {
+						delay = interval
+					}
+					retryStep++
+					nextRetryAt = time.Now().Add(delay)
+				} else {
+					retryStep = 0
+					nextRetryAt = time.Time{}
+					bootSynced = true
+					lastRun = time.Now()
+				}
 			} else {
 				logMsg("adblock auto-refresh ok: %d rules (%d bytes)", rules, nbytes)
+				retryStep = 0
+				nextRetryAt = time.Time{}
+				if rules > 0 || a.getConfig().AdblockURL == cur.AdblockURL {
+					bootSynced = true
+					lastRun = time.Now()
+				}
 			}
-			lastRun = time.Now()
 		}
 	}
 }
@@ -828,6 +894,8 @@ func (a *App) handleSaveConfig(w io.Writer, req httpReq) {
 	prevMaxRules := cfg.MaxRules
 	prevRefreshHours := cfg.AdblockRefreshHours
 	prevAdblockURL := cfg.AdblockURL
+	prevWhitelist := slices.Clone(cfg.Whitelist)
+	prevBlacklist := slices.Clone(cfg.Blacklist)
 	if err := applyConfigObj(&cfg, obj, false); err != nil {
 		a.cfgWriteMu.Unlock()
 		badReq(w, err.Error())
@@ -855,13 +923,29 @@ func (a *App) handleSaveConfig(w io.Writer, req httpReq) {
 	a.setConfig(cfg)
 	a.dns.ApplyConfig(cfg)
 	var applyErrs []string
-	if prevAdblockEnabled != cfg.AdblockEnabled || prevMaxRules != cfg.MaxRules {
-		if _, _, err := a.adblock.Reload(cfg, a.dataDir, a.runDir); err != nil {
+	_, touchedAdblockURL := obj["adblock_url"]
+	clearedAdblockURL := cfg.AdblockURL == "" && (prevAdblockURL != "" || touchedAdblockURL)
+	if clearedAdblockURL {
+		if _, _, err := a.adblock.ClearLiveFeed(cfg, a.dataDir, a.runDir); err != nil {
 			logMsg("adblock reload error: %v", err)
 			applyErrs = append(applyErrs, "adblock reload failed: "+err.Error())
 		}
 	} else {
-		a.adblock.SetListsOnly(cfg.AdblockEnabled, cfg.Whitelist, cfg.Blacklist)
+		if prevAdblockURL != cfg.AdblockURL ||
+			prevAdblockEnabled != cfg.AdblockEnabled ||
+			prevMaxRules != cfg.MaxRules ||
+			!slices.Equal(prevWhitelist, cfg.Whitelist) ||
+			!slices.Equal(prevBlacklist, cfg.Blacklist) {
+			a.adblock.BumpEpoch()
+		}
+		if prevAdblockEnabled != cfg.AdblockEnabled || prevMaxRules != cfg.MaxRules {
+			if _, _, err := a.adblock.Reload(cfg, a.dataDir, a.runDir); err != nil {
+				logMsg("adblock reload error: %v", err)
+				applyErrs = append(applyErrs, "adblock reload failed: "+err.Error())
+			}
+		} else {
+			a.adblock.SetListsOnly(cfg.AdblockEnabled, cfg.Whitelist, cfg.Blacklist)
+		}
 	}
 	if prevAdblockEnabled != cfg.AdblockEnabled || prevRefreshHours != cfg.AdblockRefreshHours || prevAdblockURL != cfg.AdblockURL {
 		a.wakeAdblockScheduler()

@@ -47,6 +47,13 @@ func DefaultPCDNConfig() PCDNConfig {
 	return PCDNConfig{Enabled: false, RatioThreshold: 0.80, MinUploadMiB: 512, WindowMinutes: 60}
 }
 
+const (
+	// minRateIntervalSec prevents a compressed sub-250ms tick (e.g. a
+	// back-to-back ticker fire right after a scheduler stall) from dividing a
+	// short burst by a tiny dt and drawing a fake spike on the live chart.
+	minRateIntervalSec = 0.25
+)
+
 type netCounters struct{ Rx, Tx uint64 }
 
 type cpuTimes struct{ total, idle uint64 }
@@ -64,11 +71,10 @@ type Monitor struct {
 	clockSuspect    func() bool
 	wasClockSuspect bool
 
-	lastNet      map[string]netCounters
-	lastAt       time.Time
-	haveLast     bool
-	lastHardware bool // Switch and netdev counters have independent baselines.
-	cache        wanCache
+	lastNet  map[string]netCounters
+	lastAt   time.Time
+	haveLast bool
+	cache    wanCache
 
 	samples *util.Ring[model.TrafficSample]
 	buckets *util.Ring[model.TrafficBucket]
@@ -88,14 +94,16 @@ type Monitor struct {
 	fallbackPerIP      map[string]int
 	fallbackWANPerIP   map[string]int
 
-	pcdn       PCDNConfig
-	pcdnActive bool
-	lastStatus model.WANStatus
+	pcdn          PCDNConfig
+	pcdnActive    bool
+	lastStatus    model.WANStatus
+	lastWANSource string
 
 	dualWANProvider  DualWANMetaProvider
 	ifaceIPCheck     IfaceIPChecker
 	dualWANMeta      DualWANMeta
 	dualWANCheckedAt time.Time
+	dualWANAsync     bool
 	curWANBytes      map[string]model.WANBucketBytes
 	dailyWANBytes    map[string]model.WANBucketBytes
 
@@ -167,14 +175,14 @@ func (m *Monitor) Tick() model.TrafficSample {
 	m.mu.Lock()
 	meta := m.refreshDualWANMetaLocked(m.now())
 	nets := m.readNetDevLocked()
-	slots := m.resolveWANSlotsLocked(nets, meta)
+	roles := m.Switch.roles()
+	slots := m.resolveWANSlotsLocked(nets, meta, roles)
 	multi := len(slots) > 1
 	var (
 		sample       model.TrafficSample
 		links        []model.WANInterfaceStatus
 		deltas       map[string]model.WANBucketBytes
 		total, delta netCounters
-		hardware     bool
 		cache        wanCache
 	)
 	// Only active interfaces share a baseline. The single-WAN path reuses
@@ -190,17 +198,17 @@ func (m *Monitor) Tick() model.TrafficSample {
 	} else {
 		iface := m.pinnedIface
 		if _, present := nets[iface]; iface == "" || !present {
-			iface = m.detectWANLocked(nets)
+			iface = m.detectWANLocked(nets, roles)
 		}
 		slots = []wanSlot{{Iface: iface}}
 		// Keep the logical interface for status. A physical port can only
 		// stand in for an automatically selected single WAN.
 		now = m.now()
-		s := m.Switch
-		if _, present := nets[iface]; s != nil && present && m.pinnedIface == "" && !meta.Enabled &&
-			(iface == "ppp0" || iface == "nbif0" || iface == s.wan) {
-			if port, w, sampleNow, ok := m.sampleSwitchLocked(iface, now); ok {
-				nets[iface], hardware, cache, now = port, true, w, sampleNow
+		wan := roles.wan
+		if _, present := nets[iface]; present && m.Switch.hasCounters() && wan != "" && m.pinnedIface == "" && !meta.Enabled &&
+			(iface == "ppp0" || iface == "nbif0" || iface == wan) {
+			if port, w, sampleNow, ok := m.sampleSwitchLocked(iface, roles.identity(wan), now); ok {
+				nets[iface], cache, now = port, w, sampleNow
 			}
 		}
 	}
@@ -219,7 +227,10 @@ func (m *Monitor) Tick() model.TrafficSample {
 
 	var prevDeltaRx, prevDeltaTx uint64
 	var prevDeltaTS time.Time
-	samePort := hardware && m.lastHardware && m.wanIface == slots[0].Iface
+	// ppp0/nbif0 can survive a change of physical WAN. A new counter
+	// source needs its own baseline even when the logical name is unchanged.
+	sameSource := cache.port == m.cache.port && (multi || m.wanIface == slots[0].Iface)
+	samePort := cache.port.name != "" && sameSource
 	if !samePort && m.cache.pending != (netCounters{}) {
 		// The old port is no longer measurable. Preserve its last estimate.
 		prevDeltaRx += m.cache.pending.Rx
@@ -234,7 +245,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 		m.dailyWANBytes = map[string]model.WANBucketBytes{}
 	}
 	dt := 0.0
-	if m.haveLast && m.lastHardware == hardware && (multi || m.wanIface == slots[0].Iface) {
+	if m.haveLast && sameSource {
 		rawDt := now.Sub(m.lastAt).Seconds()
 		if clockJump && (rawDt < 0 || rawDt > 300) {
 			dt = 0
@@ -248,7 +259,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 		nc := nets[sl.Iface]
 		var rxD, txD uint64
 		var rxB, txB int64
-		if prev, ok := m.lastNet[sl.Iface]; ok && (dt > 0 || clockJump) {
+		if prev, ok := m.lastNet[sl.Iface]; ok && sameSource && (dt > 0 || clockJump) {
 			if nc.Rx >= prev.Rx {
 				rxD = nc.Rx - prev.Rx
 			}
@@ -259,6 +270,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 			if samePort && cache.continuous(&m.cache) {
 				rx = cache.live.sum.Rx - m.cache.live.sum.Rx
 				tx = cache.live.sum.Tx - m.cache.live.sum.Tx
+				seconds = cache.live.rateSeconds(m.cache.live, dt)
 			} else if samePort && !m.cache.checked.IsZero() {
 				// A missed cache report can force an early hardware read.
 				rawSec := now.Sub(m.cache.checked).Seconds()
@@ -268,9 +280,20 @@ func (m *Monitor) Tick() model.TrafficSample {
 					seconds = rawSec
 				}
 			}
-			if seconds > 0 {
+			if seconds >= minRateIntervalSec {
 				rxB = int64(float64(rx) * 8 / seconds)
 				txB = int64(float64(tx) * 8 / seconds)
+			} else if seconds > 0 {
+				if !multi {
+					rxB, txB = m.lastStatus.RxBps, m.lastStatus.TxBps
+				} else {
+					for _, prevLink := range m.lastStatus.Interfaces {
+						if prevLink.ID == sl.ID && prevLink.Iface == sl.Iface {
+							rxB, txB = prevLink.RxBps, prevLink.TxBps
+							break
+						}
+					}
+				}
 			}
 			// A hardware reset prevents reconciliation for that direction.
 			// Keep observed bytes without turning the reset into a live spike.
@@ -330,7 +353,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 	total.Rx += cache.pending.Rx
 	total.Tx += cache.pending.Tx
 	m.lastNet, m.wanIface = next, primary
-	m.lastAt, m.haveLast, m.lastHardware = now, true, hardware
+	m.lastAt, m.haveLast = now, true
 	m.addBytesLocked(delta.Rx, delta.Tx, deltas, now, suspect, clockJump)
 	m.curSeconds += dt
 	m.readMemoryLocked()
@@ -349,6 +372,16 @@ func (m *Monitor) Tick() model.TrafficSample {
 		status.DualWAN = buildDualWANInfo(meta, slots)
 	}
 	m.lastStatus = status
+	switch {
+	case multi:
+		m.lastWANSource = "multi"
+	case cache.port.name != "":
+		m.lastWANSource = "switch:" + cache.port.name
+	case primary != "":
+		m.lastWANSource = "netdev:" + primary
+	default:
+		m.lastWANSource = ""
+	}
 	alertFn := m.alert
 	m.mu.Unlock()
 	if alertEvt != nil && alertFn != nil {
@@ -483,9 +516,13 @@ func (m *Monitor) hasCarrierLocked(iface string) bool {
 	return strings.TrimSpace(string(b)) == "1"
 }
 
-func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
+func (m *Monitor) detectWANLocked(nets map[string]netCounters, roles portRoles) string {
 	if name := m.defaultRouteLocked(nets, nil); name != "" {
-		return name
+		// Discard a stale route only when the port is confirmed bridged.
+		// An explicit default still works with multiple unbridged ports.
+		if !roles.inBridge(name) {
+			return name
+		}
 	}
 
 	// Active PPPoE or linked physical WAN ports (ZTE table-90 policy routing).
@@ -509,12 +546,8 @@ func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
 			}
 		}
 	}
-	wan := "eth0"
-	if m.Switch != nil {
-		wan = m.Switch.wan
-	}
-	if nc, ok := nets[wan]; ok && (m.hasCarrierLocked(wan) || nc.Rx+nc.Tx > 0) {
-		return wan
+	if nc, ok := nets[roles.wan]; roles.wan != "" && ok && (m.hasCarrierLocked(roles.wan) || nc.Rx+nc.Tx > 0) {
+		return roles.wan
 	}
 	for _, k := range names {
 		if strings.HasPrefix(k, "nas") || strings.HasPrefix(k, "wwan") || strings.HasPrefix(k, "rmnet") {

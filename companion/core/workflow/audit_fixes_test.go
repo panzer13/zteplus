@@ -1717,3 +1717,55 @@ func TestPhase2S3TelnetB64PeakAndPreStageBeforeTelnet(t *testing.T) {
 		}
 	})
 }
+
+func TestSetupSSHRejectsUnsupportedFirmwareBeforeTelnetAndClarifiesMissingPluginInfo(t *testing.T) {
+	// 1. SR7410 on V1.0.0.6B3.8000 (< V1.0.0.7B4.8000) is rejected right after backup, before opening Telnet.
+	prof, ok := ztecfg.ProfileByID("sr7410")
+	if !ok {
+		t.Fatal("missing sr7410 profile")
+	}
+	oldXML := `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="SR7410"/><DM name="SoftwareVer" val="V1.0.0.6B3.8000"/></Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="Lan_Enable" val="0"/></Row></Tbl></DB>`
+	oldBin, err := ztecfg.Encode([]byte(oldXML), prof.Keys[0], prof.ChunkSize)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	env := newTestEnv(t)
+	env.web.configBlob = oldBin
+	env.web.deviceInfo = WebDeviceInfo{Model: "SR7410", Firmware: "V1.0.0.6B3.8000"}
+	env.sshOpen = false
+	env.telnetOK = false
+	telnetOpened := false
+	env.deps.OpenTelnet = func(context.Context, Request) (Transport, error) {
+		telnetOpened = true
+		return nil, errors.New("should not open telnet on unsupported firmware")
+	}
+
+	req := env.req()
+	req.ProfileID = "auto"
+	_, err = SetupSSH(context.Background(), req, env.deps, SetupSSHOptions{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "V1.0.0.6B3.8000") || !strings.Contains(err.Error(), "V1.0.0.7B4.8000") {
+		t.Fatalf("SetupSSH(SR7410 6B3) err = %v, want firmware minimum error", err)
+	}
+	if telnetOpened || len(env.web.uploaded) != 0 {
+		t.Fatalf("unsupported firmware should abort before Telnet/upload (telnetOpened=%v uploads=%d)", telnetOpened, len(env.web.uploaded))
+	}
+
+	// 2. Missing PluginInfo table produces friendly upgrade guidance instead of raw table error only.
+	tr := &missingPluginInfoTransport{}
+	_, err = inspectSSHStartupWithOptions(context.Background(), tr, prof, false, &SSHResult{PluginInfoRow: -1}, nil)
+	if err == nil || !strings.Contains(err.Error(), "PluginInfo 插件自启表") || !strings.Contains(err.Error(), "V1.0.0.7B4.8000") {
+		t.Fatalf("inspectSSHStartupWithOptions err = %v, want friendly PluginInfo/firmware guidance", err)
+	}
+}
+
+type missingPluginInfoTransport struct {
+	Transport
+}
+
+func (*missingPluginInfoTransport) Kind() string { return "telnet" }
+func (*missingPluginInfoTransport) Run(_ context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "PluginInfo") {
+		return "table(PluginInfo) not find,the similar tables are as follows:\n", "", 0, nil
+	}
+	return "", "", 0, nil
+}

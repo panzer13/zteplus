@@ -16,6 +16,7 @@ import (
 
 	"zteplus/internal/config"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/model"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/stockweb"
@@ -366,5 +367,189 @@ func TestAppDiscoveryCalibratesBeforeDNSObserveAndPreservesPluginRoute(t *testin
 	a.applyDeviceTraffic(devs, true, started)
 	if got := queryAnswerIP(); got != pluginIP {
 		t.Fatalf("recovered ARP-only client lagged behind calibration: got %v, want plugin %v", got, pluginIP)
+	}
+}
+
+func TestAppMeshNodeLocalRenameAndReadOnlyStockSync(t *testing.T) {
+	var pushCalls int
+	stockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("_tag") {
+		case "":
+			w.Header().Set("x_xsrf_token", "tok1")
+			fmt.Fprint(w, "<html></html>")
+		case "login_token_json":
+			fmt.Fprint(w, `{"_sessionToken":"tok1","logintoken":"salt"}`)
+		case "login_entry":
+			w.Header().Set("Set-Cookie", "SID=s1; Path=/")
+			fmt.Fprint(w, `{"sess_token":"tok2"}`)
+		case "vue_nowversion_lua":
+			fmt.Fprint(w, `<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><IF_ERRORSTR>SUCC</IF_ERRORSTR><OBJ_DEVINFO_ID><Instance><ParaName>ModelName</ParaName><ParaValue>ZXSLC SR7100</ParaValue></Instance></OBJ_DEVINFO_ID></ajax_response_xml_root>`)
+		case "vue_logout_data":
+			fmt.Fprint(w, `{"need_refresh":true}`)
+		case "localnet_lan_detailinfo_lua":
+			pushCalls++
+			fmt.Fprint(w, `<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>`)
+		default:
+			fmt.Fprint(w, `<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>`)
+		}
+	}))
+	defer stockSrv.Close()
+
+	dir := t.TempDir()
+	arp := filepath.Join(dir, "arp")
+	if err := os.WriteFile(arp, []byte(
+		"IP address HW type Flags HW address Mask Device\n"+
+			"192.168.5.20 0x1 0x2 aa:bb:cc:00:00:01 * br0\n"+
+			"192.168.5.88 0x1 0x2 02:22:33:44:55:66 * br0\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sw := stockweb.NewService(stockweb.ServiceOptions{
+		BaseURL:  stockSrv.URL,
+		CredPath: filepath.Join(dir, "stock-web.cred"),
+	})
+	a := newTestApp(t)
+	a.stockWeb = sw
+	if _, err := a.VerifyStockWeb(t.Context(), "admin-pass", false, false); err != nil {
+		t.Fatalf("VerifyStockWeb: %v", err)
+	}
+	a.devs = stewards.NewDeviceRegistry(arp, "", nil, time.Now)
+	a.devs.Refresh()
+	offlineStockName := "阁楼节点"
+	a.mesh = stewards.NewMeshDataObserver(func(context.Context) stewards.MeshSnapshotResult {
+		return stewards.MeshSnapshotResult{
+			Topology: &model.MeshTopology{
+				Enabled:     true,
+				Role:        "master",
+				OnlineCount: 1,
+				TotalCount:  2,
+				Nodes: []model.MeshNode{
+					{
+						ID:         "mesh-aabbcc000001",
+						Name:       "卧室子路由",
+						StockName:  "卧室子路由",
+						StockAlias: "卧室子路由",
+						Model:      "ZXSLC SR7310",
+						MAC:        "aa:bb:cc:00:00:01",
+						IP:         "192.168.5.20",
+						Online:     true,
+						Backhaul:   "wired",
+						Hops:       1,
+					},
+					{
+						ID:         "mesh-aabbcc000002",
+						Name:       offlineStockName,
+						StockName:  offlineStockName,
+						StockAlias: offlineStockName,
+						Model:      "ZXSLC SR7011",
+						MAC:        "aa:bb:cc:00:00:02",
+						Online:     false,
+						ParentMAC:  "aa:bb:cc:00:00:01",
+						ParentName: "卧室子路由",
+						Hops:       2,
+					},
+				},
+			},
+			ClientLinks: map[string]stewards.DeviceLinkMeta{
+				"aa:bb:cc:00:00:01": {Active: true, IsMeshNode: true, MeshName: "卧室子路由", StockAlias: "卧室子路由", ConnectionType: "wired"},
+				"02:22:33:44:55:66": {Active: true, BehindMesh: true, MeshParent: "卧室子路由", MeshParentMAC: "aa:bb:cc:00:00:01", ConnectionType: "wifi", WiFiBand: "5G"},
+			},
+		}
+	}, time.Now)
+
+	// 1. Local rename persists in config, skips stock :80 write-back even if SyncStock=true,
+	//    updates Status().Mesh, cascades to 2-hop child ParentName, and cascades to client MeshParent.
+	alias := "主卧节点"
+	updated, err := a.UpdateDevice("aa:bb:cc:00:00:01", server.DevicePatch{Alias: &alias, SyncStock: true})
+	if err != nil {
+		t.Fatalf("UpdateDevice mesh node: %v", err)
+	}
+	if updated.Alias != "主卧节点" || updated.StockSyncOK != nil {
+		t.Fatalf("unexpected mesh update result: %+v", updated)
+	}
+	if pushCalls != 0 {
+		t.Fatalf("Mesh node rename must not push back to stock :80, got %d calls", pushCalls)
+	}
+
+	st := a.Status()
+	if st.Mesh == nil || len(st.Mesh.Nodes) != 2 {
+		t.Fatalf("unexpected status mesh: %+v", st.Mesh)
+	}
+	byMAC := map[string]model.MeshNode{}
+	for _, n := range st.Mesh.Nodes {
+		byMAC[n.MAC] = n
+	}
+	if n := byMAC["aa:bb:cc:00:00:01"]; n.Name != "主卧节点" || n.Alias != "主卧节点" || n.StockName != "卧室子路由" {
+		t.Fatalf("status mesh node1 after rename = %+v", n)
+	}
+	if n := byMAC["aa:bb:cc:00:00:02"]; n.ParentName != "主卧节点" {
+		t.Fatalf("2-hop child ParentName = %q, want 主卧节点", n.ParentName)
+	}
+	devs := a.Devices()
+	foundClient := false
+	for _, d := range devs {
+		if d.MAC == "02:22:33:44:55:66" {
+			foundClient = true
+			if d.MeshParent != "主卧节点" {
+				t.Fatalf("attached client MeshParent = %q, want 主卧节点", d.MeshParent)
+			}
+		}
+	}
+	if !foundClient {
+		t.Fatal("attached client missing from Devices()")
+	}
+	netSnap, ok := a.signedHostOptions().NetworkSnapshot().(map[string]any)
+	if !ok {
+		t.Fatalf("NetworkSnapshot = %T, want map[string]any", a.signedHostOptions().NetworkSnapshot())
+	}
+	netMesh, ok := netSnap["mesh"].(*model.MeshTopology)
+	if !ok || netMesh == nil || len(netMesh.Nodes) != 2 {
+		t.Fatalf("NetworkSnapshot[mesh] = %#v, want 2-node *model.MeshTopology", netSnap["mesh"])
+	}
+	for _, n := range netMesh.Nodes {
+		if n.MAC == "aa:bb:cc:00:00:01" && n.Name != "主卧节点" {
+			t.Fatalf("NetworkSnapshot[mesh] node1 Name = %q, want 主卧节点", n.Name)
+		}
+		if n.MAC == "aa:bb:cc:00:00:02" && n.ParentName != "主卧节点" {
+			t.Fatalf("NetworkSnapshot[mesh] node2 ParentName = %q, want 主卧节点", n.ParentName)
+		}
+	}
+
+	// 2. Clearing local alias restores stock display name across Mesh topology and clients.
+	empty := ""
+	if _, err := a.UpdateDevice("aa:bb:cc:00:00:01", server.DevicePatch{Alias: &empty}); err != nil {
+		t.Fatalf("clear mesh node alias: %v", err)
+	}
+	st = a.Status()
+	for _, n := range st.Mesh.Nodes {
+		if n.MAC == "aa:bb:cc:00:00:01" && (n.Name != "卧室子路由" || n.Alias != "") {
+			t.Fatalf("node1 after clear = %+v", n)
+		}
+		if n.MAC == "aa:bb:cc:00:00:02" && n.ParentName != "卧室子路由" {
+			t.Fatalf("node2 ParentName after clear = %q", n.ParentName)
+		}
+	}
+
+	// 3. SyncStockAliases pulls stock aliases for both online and offline Mesh sub-routers.
+	res, err := a.SyncStockAliases(t.Context())
+	if err != nil {
+		t.Fatalf("SyncStockAliases: %v", err)
+	}
+	if res.Updated != 2 {
+		t.Fatalf("expected 2 mesh stock aliases synced (online + offline), got %+v", res)
+	}
+	saved := a.store.Get().Devices
+	if saved["aa:bb:cc:00:00:01"].Alias != "卧室子路由" || saved["aa:bb:cc:00:00:02"].Alias != "阁楼节点" {
+		t.Fatalf("synced mesh aliases mismatch: %+v", saved)
+	}
+	// 4. Second sync updates an offline Mesh node whose stock alias changed.
+	offlineStockName = "阁楼新名"
+	res2, err := a.SyncStockAliases(t.Context())
+	if err != nil {
+		t.Fatalf("second SyncStockAliases: %v", err)
+	}
+	if res2.Updated != 1 || a.store.Get().Devices["aa:bb:cc:00:00:02"].Alias != "阁楼新名" {
+		t.Fatalf("second offline mesh sync failed: res=%+v alias=%q", res2, a.store.Get().Devices["aa:bb:cc:00:00:02"].Alias)
 	}
 }

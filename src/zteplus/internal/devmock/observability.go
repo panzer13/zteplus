@@ -228,7 +228,7 @@ func (b *Backend) DNSAnalytics(limit int) dnsguard.DNSAnalytics {
 		BlockedTotal:   288,
 		FailedTotal:    9,
 		BlockRate:      0.15,
-		TopBlocked:     trimD([]dnsguard.DomainCount{{Domain: "ads.example", Count: 42}}),
+		TopBlocked:     trimD([]dnsguard.DomainCount{{Domain: "ads.example", Count: 42, Last: b.now()}}),
 		TopFailing:     trimD([]dnsguard.DomainCount{{Domain: "fail.example", Count: 3}}),
 		TopQueried:     trimD([]dnsguard.DomainCount{{Domain: "api.example", Count: 110}}),
 		TopDevices:     []dnsguard.DeviceDNSCount{{MAC: "02:11:22:33:44:02", Queries: 200, Blocked: 30, Failed: 1}},

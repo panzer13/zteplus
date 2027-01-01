@@ -34,6 +34,9 @@ ZTEPlus 与独立工具箱 `ZTEPlus-Tool` 全部代码及官方插件**永久免
 
 | 日期 | 署名 | 金额 | 渠道 |
 | :--- | :--- | :---: | :---: |
+| `2026-12-31` | `顾` | `¥19.99` | 微信赞赏 |
+| `2026-12-31` | `.` | `¥1` | 微信赞赏 |
+| `2026-12-30` | `yang1604454533` | `¥10` | 微信赞赏 |
 | `2026-12-29` | `Yueping` | `¥10` | 微信赞赏 |
 | `2026-12-28` | `哥哥科技 PiliBro` | `¥4.9` | 微信赞赏 |
 | `2026-12-27` | `**正` | `¥10` | 微信赞赏 |
@@ -42,11 +45,13 @@ ZTEPlus 与独立工具箱 `ZTEPlus-Tool` 全部代码及官方插件**永久免
 
 ## 三、开发者与社区致谢
 
+> 感谢每一位以任何形式参与 ZTEPlus 建设的人，无论你的名字是否出现在贡献者列表中，你都是这个开源生态的一部分。
+
 ### 代码贡献者
 
 感谢每一位向主仓库、工具箱、Web 控制台与文档提交代码和改进的 [**GitHub Contributors**](https://github.com/MiohalationM/zteplus/graphs/contributors)：
 
-- [`@WSJAAS`](https://github.com/WSJAAS) · [`@kongjue`](https://github.com/kongjue) · [`@conversun`](https://github.com/conversun) · [`@chasedream1129`](https://github.com/chasedream1129) · [`@Hiyajomaho-num9`](https://github.com/Hiyajomaho-num9) · [`@hkslover`](https://github.com/hkslover) · [`@wang13434`](https://github.com/wang13434)
+- [`@WSJAAS`](https://github.com/WSJAAS) · [`@kongjue`](https://github.com/kongjue) · [`@conversun`](https://github.com/conversun) · [`@Chen1250734885`](https://github.com/Chen1250734885) · [`@chasedream1129`](https://github.com/chasedream1129) · [`@Hiyajomaho-num9`](https://github.com/Hiyajomaho-num9) · [`@hkslover`](https://github.com/hkslover) · [`@wang13434`](https://github.com/wang13434)
 
 ### 插件生态开发者
 

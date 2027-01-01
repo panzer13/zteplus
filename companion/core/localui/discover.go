@@ -329,10 +329,11 @@ func discoverLocalResources(baseWorkDir, workDirOverride, profileDir, legacyDir,
 			}
 			cand := filepath.Join(bdir, e.Name(), "config.bin")
 			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Size() > 72 {
-				// Skip post-install snapshots marked CleanStock=false from restore quick-pick chips.
+				// Skip post-install snapshots marked CleanStock=false from restore quick-pick chips,
+				// except SR7011 backups whose only flag is qduu_ssh (shared with factory NetEase UU).
 				if rawM, mErr := os.ReadFile(filepath.Join(bdir, e.Name(), "manifest.json")); mErr == nil {
 					var m workflow.Manifest
-					if json.Unmarshal(rawM, &m) == nil && m.CleanStock != nil && !*m.CleanStock {
+					if json.Unmarshal(rawM, &m) == nil && m.CleanStock != nil && !*m.CleanStock && !workflow.IsStockUUPendingOnlyFlags(m.ConfigFlags) {
 						continue
 					}
 				}

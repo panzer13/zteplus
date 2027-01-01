@@ -39,6 +39,10 @@ type DeviceRegistry struct {
 	stockIPv6  map[string]string
 	arpOnly    map[string]bool // ARP-only discovery candidates without explicit AccessDev online evidence
 	staleARP   map[string]bool // suppressed ARP-only candidates, still eligible for live sampling
+
+	switchStats *SwitchStats
+	roles       portRoles         // snapshot corresponding to the last discovery
+	portSilk    map[string]string // ethN -> DevInfo.DeviceSummary silkscreen
 }
 
 // NewDeviceRegistry creates a registry.  Paths may be empty to disable a source.
@@ -48,6 +52,7 @@ func NewDeviceRegistry(arpPath, leasesPath string, overrides map[string]config.D
 	}
 	r := &DeviceRegistry{
 		arpPath: arpPath, leasesPath: leasesPath, now: now,
+		roles:     defaultPortRoles,
 		overrides: map[string]config.DeviceOverride{},
 		devices:   map[string]*model.Device{},
 	}
@@ -60,7 +65,7 @@ func NewDeviceRegistry(arpPath, leasesPath string, overrides map[string]config.D
 		// Keep paused and labelled devices editable after a reboot, even while offline.
 		if v.Paused || v.SmartHome {
 			r.devices[mac] = &model.Device{MAC: mac, Alias: v.Alias, Icon: v.Icon, Known: v.Known, Role: v.Role,
-				AdblockBypass: v.AdblockBypass, UUCoexist: v.UUCoexist, SmartHome: v.SmartHome, Paused: v.Paused}
+				AdblockBypass: v.AdblockBypass, IgnoreHighUpload: v.IgnoreHighUpload, UUCoexist: v.UUCoexist, SmartHome: v.SmartHome, Paused: v.Paused}
 		}
 	}
 	return r
@@ -81,6 +86,28 @@ func (r *DeviceRegistry) SetLANBridge(iface string) {
 func (r *DeviceRegistry) SetWANPort(name string) {
 	r.mu.Lock()
 	r.wanPort = strings.TrimSpace(name)
+	r.mu.Unlock()
+}
+
+// SetSwitchStats shares the physical LAN membership used by the traffic meter.
+func (r *DeviceRegistry) SetSwitchStats(s *SwitchStats) {
+	r.mu.Lock()
+	r.switchStats = s
+	r.mu.Unlock()
+}
+
+// SetPortSilk stores the stock chassis silkscreen names parsed from
+// DevInfo.DeviceSummary (ethN -> silkscreen). Used only as a display label.
+func (r *DeviceRegistry) SetPortSilk(silk map[string]string) {
+	var cloned map[string]string
+	if len(silk) > 0 {
+		cloned = make(map[string]string, len(silk))
+		for k, v := range silk {
+			cloned[k] = v
+		}
+	}
+	r.mu.Lock()
+	r.portSilk = cloned
 	r.mu.Unlock()
 }
 
@@ -123,13 +150,19 @@ func (r *DeviceRegistry) Refresh() []model.Device {
 	leasesPath := r.leasesPath
 	lanBridge := r.lanBridge
 	wanPort := r.wanPort
+	sw := r.switchStats
 	lanPrefix := r.lanPrefix
+	silk := r.portSilk
 	r.mu.Unlock()
 
+	roles := sw.rolesOrDefault(wanPort)
+	if len(silk) > 0 {
+		roles.silk = silk
+	}
 	arp := map[string]model.Device{}
 	if arpPath != "" {
 		if b, err := os.ReadFile(arpPath); err == nil {
-			for _, d := range ParseARPForBridgeWAN(b, lanBridge, wanPort) {
+			for _, d := range parseARPForPorts(b, lanBridge, roles) {
 				arp[d.MAC] = d
 			}
 		}
@@ -228,6 +261,7 @@ func (r *DeviceRegistry) Refresh() []model.Device {
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.roles = roles
 	for mac, d := range arp {
 		meta := leases[mac]
 		if iface, ok := containers[mac]; ok {
@@ -273,7 +307,7 @@ const deviceRetention = 7 * 24 * time.Hour
 // device.  Such entries are never pruned: the user expects them back.
 func customised(d model.Device) bool {
 	return d.Role != model.RoleSmart || d.Alias != "" || d.Icon != "" || d.AdblockBypass ||
-		d.Known || d.UUCoexist || d.SmartHome || d.PauseUntil != 0 || d.Paused
+		d.IgnoreHighUpload || d.Known || d.UUCoexist || d.SmartHome || d.PauseUntil != 0 || d.Paused
 }
 
 func (r *DeviceRegistry) mergeLocked(mac string, arp model.Device, meta dhcpInfo, online bool, now time.Time) {
@@ -300,7 +334,7 @@ func (r *DeviceRegistry) mergeLocked(mac string, arp model.Device, meta dhcpInfo
 	}
 	if lease.Interface != "" {
 		dev.Interface = lease.Interface
-	} else if arp.Interface != "" && dev.Interface == "" {
+	} else if arp.Interface != "" && (dev.Interface == "" || r.roles.inBridge(arp.Interface)) {
 		dev.Interface = arp.Interface
 	}
 	if meta.isContainer && dev.Hostname == "" && dev.Interface != "" {
@@ -318,6 +352,7 @@ func (r *DeviceRegistry) mergeLocked(mac string, arp model.Device, meta dhcpInfo
 	dev.Alias = ov.Alias
 	dev.Icon = ov.Icon
 	dev.AdblockBypass = ov.AdblockBypass
+	dev.IgnoreHighUpload = ov.IgnoreHighUpload
 	dev.Known = ov.Known
 	dev.UUCoexist = ov.UUCoexist
 	dev.SmartHome, dev.Paused = ov.SmartHome, ov.Paused
@@ -398,6 +433,7 @@ func (r *DeviceRegistry) Update(mac string, patch config.DeviceOverride) (config
 	dev.Icon = patch.Icon
 	dev.Role = patch.Role
 	dev.AdblockBypass = patch.AdblockBypass
+	dev.IgnoreHighUpload = patch.IgnoreHighUpload
 	dev.Known = patch.Known
 	dev.UUCoexist = patch.UUCoexist
 	dev.SmartHome, dev.Paused = patch.SmartHome, patch.Paused
@@ -757,6 +793,23 @@ func ApplyIPv6Neighbors(devices []model.Device, neigh map[string][]string) {
 // ApplyDeviceLinkMeta enriches a device slice in-place with stock LaninfoDev /
 // EasyMesh link topology metadata and sensible local-interface fallbacks.
 func ApplyDeviceLinkMeta(devices []model.Device, links map[string]DeviceLinkMeta) {
+	defaultPortRoles.applyDeviceLinkMeta(devices, links)
+}
+
+// ApplyDeviceLinkMeta uses the same port snapshot as ARP discovery, including
+// when a cached device list is served without another filesystem probe.
+func (r *DeviceRegistry) ApplyDeviceLinkMeta(devices []model.Device, links map[string]DeviceLinkMeta) {
+	r.mu.Lock()
+	roles := r.roles
+	silk := r.portSilk
+	r.mu.Unlock()
+	if len(silk) > 0 {
+		roles.silk = silk
+	}
+	roles.applyDeviceLinkMeta(devices, links)
+}
+
+func (p portRoles) applyDeviceLinkMeta(devices []model.Device, links map[string]DeviceLinkMeta) {
 	for i := range devices {
 		d := &devices[i]
 		if d.Internal {
@@ -813,10 +866,28 @@ func ApplyDeviceLinkMeta(devices []model.Device, links map[string]DeviceLinkMeta
 			switch {
 			case isWirelessDeviceIface(d.Interface) || d.RateSource == "wifi" || d.Signal < 0 || d.WiFiMode != "":
 				d.ConnectionType = "wifi"
-			case isEthLANIface(d.Interface):
+			case p.isLANPort(d.Interface):
 				d.ConnectionType = "wired"
-				if d.PortLabel == "" && d.MeshParent == "" && d.MeshParentMAC == "" {
+				if d.PortLabel == "" && d.MeshParent == "" && d.MeshParentMAC == "" && !d.BehindMesh && d.Interface != "eth0" {
 					d.PortLabel = "LAN" + d.Interface[3:]
+				}
+			}
+		}
+		if d.ConnectionType == "wired" && !d.BehindMesh && p.isLANPort(d.Interface) {
+			switch {
+			case p.bridged && d.Interface == "eth4": // SR7420 SFP+ socket
+				d.PortLabel = "SFP+"
+			case d.Interface == "eth0":
+				// eth0 was the factory WAN socket. When blind-mate remapping
+				// turns it into a LAN port, show the stock chassis silkscreen
+				// from DevInfo.DeviceSummary (e.g. "W-2.5-WAN" / "E-2.5-LAN1");
+				// if firmware exposes none, keep "eth0" rather than guess LANx.
+				if d.PortLabel == "" {
+					if silk := p.silkName("eth0"); silk != "" {
+						d.PortLabel = silk
+					} else {
+						d.PortLabel = "eth0"
+					}
 				}
 			}
 		}
@@ -840,14 +911,15 @@ func (r *DeviceRegistry) Summary() model.DeviceSummary {
 	return sum
 }
 
-// isWANARPInterface reports whether iface is a WAN/uplink interface whose ARP
-// entries must not be treated as LAN devices. wanPort overrides the default
-// eth0 WAN port when the switch layout maps WAN elsewhere (e.g. eth4).
-func isWANARPInterface(iface, wanPort string) bool {
+// Exclude all unbridged uplinks in live mode, including secondary WANs.
+func (p *portRoles) isWANARPInterface(iface string) bool {
 	if iface == "" {
 		return false
 	}
-	if iface == wanPort || iface == "lo" || iface == "sw" || iface == "idm" {
+	if n, ok := ethIndex(iface); ok {
+		return p.lan&(1<<n) == 0
+	}
+	if iface == p.wan || iface == "lo" || iface == "sw" || iface == "idm" {
 		return true
 	}
 	for _, prefix := range []string{"nbif", "ppp", "nas", "wwan", "rmnet", "pon", "oam"} {
@@ -874,11 +946,11 @@ func ParseARPForBridge(b []byte, lanBridge string) []model.Device {
 // ParseARPForBridgeWAN is ParseARPForBridge with an explicit WAN physical port
 // override. An empty wanPort keeps the legacy eth0 filtering.
 func ParseARPForBridgeWAN(b []byte, lanBridge, wanPort string) []model.Device {
+	return parseARPForPorts(b, lanBridge, rolesForWAN(strings.TrimSpace(wanPort)))
+}
+
+func parseARPForPorts(b []byte, lanBridge string, roles portRoles) []model.Device {
 	lanBridge = strings.TrimSpace(lanBridge)
-	wanPort = strings.TrimSpace(wanPort)
-	if wanPort == "" {
-		wanPort = "eth0"
-	}
 	strictBridge := lanBridge != "" && lanBridge != "br0"
 	var out []model.Device
 	sc := bufio.NewScanner(strings.NewReader(string(b)))
@@ -902,7 +974,7 @@ func ParseARPForBridgeWAN(b []byte, lanBridge, wanPort string) []model.Device {
 			if f[5] != lanBridge {
 				continue
 			}
-		} else if isWANARPInterface(f[5], wanPort) {
+		} else if roles.isWANARPInterface(f[5]) {
 			continue
 		}
 		mac, err := util.NormalizeMAC(f[3])

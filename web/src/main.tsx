@@ -27,6 +27,7 @@ import {
   Wrench,
 } from 'lucide-preact'
 import { api, ApiError, setSession, useRemote, useTelemetry, waitAndReload } from './api'
+import { detectHomeScreenPlatform, homeScreenHint, isStandaloneDisplay, type InstallPromptEvent } from './webapp'
 import { formatRecoveryAction, t } from './i18n'
 import {
   resolveScopeBarMode,
@@ -743,6 +744,24 @@ function Console({ leave }: { leave: () => void }) {
     }
     show('alerts')
   }
+  const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent>()
+  const [installedApp, setInstalledApp] = useState(() => isStandaloneDisplay())
+  useEffect(() => {
+    const onPrompt = (e: Event) => {
+      e.preventDefault()
+      setInstallPrompt(e as InstallPromptEvent)
+    }
+    const onInstalled = () => {
+      setInstallPrompt(undefined)
+      setInstalledApp(true)
+    }
+    window.addEventListener('beforeinstallprompt', onPrompt)
+    window.addEventListener('appinstalled', onInstalled)
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onPrompt)
+      window.removeEventListener('appinstalled', onInstalled)
+    }
+  }, [])
   const lastServer = useRef<{uptime: number; build: string}>()
   useEffect(() => {
     try {
@@ -1081,6 +1100,28 @@ function Console({ leave }: { leave: () => void }) {
       {overlay === 'more' && (
         <Modal title={t.more} close={close}>
           {nav(true)}
+          {!installedApp && (
+            <div class="homescreen-tip">
+              <div class="homescreen-tip-copy">
+                <strong>添加到主屏幕</strong>
+                <small>{homeScreenHint(detectHomeScreenPlatform())}</small>
+              </div>
+              {installPrompt && (
+                <Button
+                  kind="primary"
+                  onClick={() => {
+                    const ev = installPrompt
+                    setInstallPrompt(undefined)
+                    void ev.prompt().then(() => ev.userChoice).then((choice) => {
+                      if (choice.outcome === 'accepted') setInstalledApp(true)
+                    }).catch(() => {})
+                  }}
+                >
+                  安装到桌面
+                </Button>
+              )}
+            </div>
+          )}
         </Modal>
       )}
       {overlay === 'account' && <Account close={close} leave={leave} />}

@@ -31,10 +31,27 @@ test('formatMeshBackhaul describes wired, wireless, and offline sub-routers', ()
     formatMeshBackhaul({ online: false, backhaul: 'wired', model: 'ZXSLC SR7100', name: '书房路由' }),
     '已离线 · ZXSLC SR7100',
   )
+  assert.equal(
+    formatMeshBackhaul({ online: true, stock_offline: true, backhaul: 'wired', port_label: 'LAN2', name: 'BE6800' }),
+    '原厂 Mesh 离线 · 仅网络连通',
+  )
 })
 
 test('formatMeshSummary reflects all-online and partial-offline states', () => {
   assert.deepEqual(formatMeshSummary({ enabled: true, online_count: 2, total_count: 2 }), { text: '2 台在线', tone: 'ok' })
+  assert.deepEqual(
+    formatMeshSummary({
+      enabled: true,
+      online_count: 3,
+      total_count: 3,
+      nodes: [
+        { id: '1', name: 'AP1', online: true, stock_offline: true, client_count: 0 },
+        { id: '2', name: 'AP2', online: true, stock_offline: true, client_count: 0 },
+        { id: '3', name: 'AP3', online: true, client_count: 4 },
+      ],
+    }),
+    { text: '2 台原厂离线', tone: 'warn' },
+  )
   assert.deepEqual(formatMeshSummary({ enabled: true, online_count: 1, total_count: 2 }), { text: '1/2 在线', tone: 'warn' })
   assert.deepEqual(formatMeshSummary(undefined), { text: '', tone: 'muted' })
 })

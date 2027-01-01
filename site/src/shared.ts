@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 export const origin = 'https://zteplus.org'
 export const github = 'https://github.com/MiohalationM/zteplus'
 export const cnbReleases = 'https://cnb.cool/zteplus/zteplus/-/releases'
-export const latestRelease = 'v2.4.0'
+export const latestRelease = 'v2.4.7'
 export const qqGroupNumber = '1020223454'
 export const qqGroupUrl = 'https://qm.qq.com/q/lRM06u19rW'
 export const afdianUrl = 'https://afdian.com/a/miohalation'
@@ -78,6 +78,7 @@ ${
   docs
     ? ''
     : `<footer><div class="wrap"><div class="footer-top">${logo}<nav>${links}<a href="${github}">GitHub ${icon('arrow-up-right')}</a></nav></div>
+<p class="footer-thanks">感谢每一位以任何形式参与 ZTEPlus 建设的人，无论你的名字是否出现在贡献者列表中，你都是这个开源生态的一部分。<a href="/docs/sponsors/">致谢与赞赏名单 →</a></p>
 <div class="footer-bottom"><span>独立开源社区项目，与中兴通讯无关联。按 GPL-3.0 原样提供，请先冷备并自担风险。</span><a href="/docs/disclaimer/">免责声明</a><a href="/docs/report/">问题反馈</a><a href="/docs/sponsors/">致谢与赞赏</a><button type="button" class="footer-link" data-open="qq-group">QQ 交流群 ${qqGroupNumber}</button><button type="button" class="footer-link" data-open="sponsor">赞赏支持</button><a href="https://linux.do" target="_blank" rel="noopener noreferrer">LINUX DO 社区</a><a href="${github}/blob/main/LICENSE">核心 GPL-3.0</a><span>官方插件 MIT</span></div></div></footer>`
 }
 <dialog id="search" aria-label="搜索文档"><div class="search-field">${icon('search')}<input aria-label="输入关键词" type="search" placeholder="搜索文档、机型、命令…" autocomplete="off"><button type="button" class="search-clear" hidden aria-label="清空搜索">${icon('x')}</button><button type="button" data-close aria-label="关闭搜索">${icon('x')}</button></div>

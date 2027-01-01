@@ -944,3 +944,121 @@ func TestLoginPreemptRejectsHTMLAndUnconfirmedReplies(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginRejectsErrorFieldsEvenWhenNeedRefreshAndRefreshesXSRFToken(t *testing.T) {
+	const pw = "stock-admin"
+	const salt = "salt-xyz"
+
+	// 1. Error fields (loginErrMsg / loginErrType / loginErrCode / lockingTime)
+	// must reject Login() even when firmware also returns login_need_refresh=true.
+	for _, tc := range []struct {
+		name      string
+		replyJSON string
+		wantSub   string
+	}{
+		{
+			name:      "errMsg_with_need_refresh",
+			replyJSON: `{"login_need_refresh":true,"loginErrMsg":"用户名或密码错误"}`,
+			wantSub:   "用户名或密码错误",
+		},
+		{
+			name:      "errType_with_need_refresh",
+			replyJSON: `{"login_need_refresh":true,"loginErrType":"e_exceed_max_user"}`,
+			wantSub:   "e_exceed_max_user",
+		},
+		{
+			name:      "errCode_and_lockingTime_with_need_refresh",
+			replyJSON: `{"login_need_refresh":true,"loginErrCode":2,"lockingTime":60}`,
+			wantSub:   "已锁定 60 秒",
+		},
+		{
+			name:      "non_json_html_reply",
+			replyJSON: `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN"><html>login</html>`,
+			wantSub:   "unexpected login reply",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("_tag") {
+				case "":
+					_, _ = w.Write([]byte("<html>login</html>"))
+				case "login_token_json":
+					_, _ = w.Write([]byte(`{"_sessionToken":"tok-0","logintoken":"` + salt + `"}`))
+				case "login_entry":
+					_, _ = w.Write([]byte(tc.replyJSON))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			u, _ := url.Parse(srv.URL)
+			c, err := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			err = c.Login(context.Background(), pw)
+			if !errors.Is(err, ErrLoginRejected) {
+				t.Fatalf("Login() err = %v, want ErrLoginRejected", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Login() err = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if c.Authenticated() {
+				t.Fatal("Authenticated() must be false after rejected login")
+			}
+		})
+	}
+
+	// 2. Clean login_need_refresh=true must preserve newer x_xsrf_token header
+	// and fetch vue_userif_data so rotated post-login tokens are used immediately.
+	t.Run("clean_need_refresh_rotates_token", func(t *testing.T) {
+		var sawPrepareToken string
+		configBlob := append([]byte{0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x04}, bytes.Repeat([]byte{0x33}, 64)...)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("_tag") {
+			case "":
+				w.Header().Set("x_xsrf_token", "pre-tok")
+				_, _ = w.Write([]byte("<html>login</html>"))
+			case "login_token_json":
+				_, _ = w.Write([]byte(`{"_sessionToken":"pre-tok","logintoken":"` + salt + `"}`))
+			case "login_entry":
+				w.Header().Set("Set-Cookie", "SID=sid-ok; Path=/")
+				w.Header().Set("x_xsrf_token", "hdr-tok")
+				_, _ = w.Write([]byte(`{"login_need_refresh":true,"sess_token":"stale-json-tok"}`))
+			case "vue_userif_data":
+				w.Header().Set("x_xsrf_token", "rotated-post-login-tok")
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID></ajax_response_xml_root>`))
+			case "vue_loadprevent_data":
+				_ = r.ParseForm()
+				sawPrepareToken = r.FormValue("sessToken")
+				_, _ = w.Write([]byte("SUCC"))
+			case "vue_cloudupload_data", "vue_dereset_data":
+				_, _ = w.Write([]byte("SUCC"))
+			case "do_download_usercfg":
+				_, _ = w.Write(configBlob)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL)
+		c, err := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := c.Login(context.Background(), pw); err != nil {
+			t.Fatalf("Login() unexpected err = %v", err)
+		}
+		if c.token != "rotated-post-login-tok" {
+			t.Fatalf("post-login token = %q, want rotated-post-login-tok", c.token)
+		}
+		if _, err := c.DownloadConfig(context.Background()); err != nil {
+			t.Fatalf("DownloadConfig() err = %v", err)
+		}
+		if sawPrepareToken != "rotated-post-login-tok" {
+			t.Fatalf("prepare sessToken = %q, want rotated-post-login-tok", sawPrepareToken)
+		}
+	})
+}

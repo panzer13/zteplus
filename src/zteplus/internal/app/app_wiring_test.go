@@ -15,11 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"zteplus/internal/config"
 	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/platform"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
+	"zteplus/internal/stewards"
 	"zteplus/internal/usbstore"
 )
 
@@ -84,6 +86,19 @@ func TestAppPlatformAndBuiltinAppletsWiring(t *testing.T) {
 	}
 	if snap, ok := hostOpts.NetworkSnapshot().(map[string]any); !ok || snap["host_vendor"] != "miwifi" {
 		t.Fatalf("NetworkSnapshot host_vendor = %#v, want miwifi", snap)
+	} else {
+		if _, ok := snap["model"].(string); !ok {
+			t.Fatalf("NetworkSnapshot missing string model: %#v", snap["model"])
+		}
+		if ports, ok := snap["ports"].([]hwprofile.EthPort); !ok || ports == nil {
+			t.Fatalf("NetworkSnapshot ports = %#v, want non-nil []hwprofile.EthPort", snap["ports"])
+		}
+		if radios, ok := snap["radios"].([]hwprofile.RadioSummary); !ok || radios == nil {
+			t.Fatalf("NetworkSnapshot radios = %#v, want non-nil []hwprofile.RadioSummary", snap["radios"])
+		}
+		if _, hasMesh := snap["mesh"]; hasMesh {
+			t.Fatalf("NetworkSnapshot unexpectedly included mesh without topology: %#v", snap["mesh"])
+		}
 	}
 
 	// ActiveUSBFreeSpace returns (0, false) cleanly without bound USB volume.
@@ -557,9 +572,9 @@ func TestSignedHostOptionsTierExecCacheAndBuiltinApplets(t *testing.T) {
 		want int64
 	}{
 		{name: "compact", tier: hwprofile.TierCompact, want: 16 << 20},
-		{name: "standard", tier: hwprofile.TierStandard, want: 32 << 20},
-		{name: "pro", tier: hwprofile.TierPro, want: 48 << 20},
-		{name: "ultra", tier: hwprofile.TierUltra, want: 48 << 20},
+		{name: "standard", tier: hwprofile.TierStandard, want: 48 << 20},
+		{name: "pro", tier: hwprofile.TierPro, want: 72 << 20},
+		{name: "ultra", tier: hwprofile.TierUltra, want: 96 << 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -819,5 +834,213 @@ collectLoop:
 	setVols(makeVol(vol3Dir, ""))
 	if _, err := a.BindUSBVolume(vol3Dir); err == nil || !strings.Contains(err.Error(), "请先解除当前 USB 扩展盘绑定") {
 		t.Fatalf("expected error switching away from detached volume with installed plugin, got %v", err)
+	}
+}
+
+func TestPreparePowerActionGuardsAndTimeline(t *testing.T) {
+	a := newTestApp(t)
+
+	if err := a.PreparePowerAction("shutdown"); err == nil {
+		t.Fatal("expected error for invalid power action")
+	}
+
+	a.updatePendingFlag.Store(true)
+	if err := a.PreparePowerAction("restart"); err == nil {
+		t.Fatal("expected error while update pending")
+	}
+	a.updatePendingFlag.Store(false)
+
+	a.updateOpMu.Lock()
+	if err := a.PreparePowerAction("reboot"); err == nil {
+		a.updateOpMu.Unlock()
+		t.Fatal("expected error while updateOpMu held")
+	}
+	a.updateOpMu.Unlock()
+
+	if a.pluginHost.restarting.Load() {
+		t.Fatal("restarting flag set after rejected power actions")
+	}
+
+	if err := a.PreparePowerAction("reboot"); err != nil {
+		t.Fatalf("PreparePowerAction(reboot): %v", err)
+	}
+	if !a.pluginHost.restarting.Load() || !a.powerStopping.Load() {
+		t.Fatal("expected restarting and powerStopping latched after PreparePowerAction")
+	}
+	if _, ok := a.TryPackageWork(); ok {
+		t.Fatal("TryPackageWork must reject new package work after PreparePowerAction")
+	}
+	if _, err := a.ApplyUpdate(t.Context(), "any-token"); err == nil {
+		t.Fatal("ApplyUpdate must be rejected after PreparePowerAction")
+	}
+	page, err := a.TimelinePage(10, "")
+	if err != nil {
+		t.Fatalf("TimelineEvents: %v", err)
+	}
+	found := false
+	for _, ev := range page.Events {
+		if ev.Kind == "system.reboot" && ev.Result == "pending" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected system.reboot pending event in timeline, got %+v", page.Events)
+	}
+}
+
+func TestIPv6GuardStewardStatusAndReconcile(t *testing.T) {
+	a := newTestApp(t)
+	findV6 := func() model.StewardStatus {
+		for _, s := range a.Status().Stewards {
+			if s.ID == "ipv6-guard" {
+				return s
+			}
+		}
+		t.Fatal("ipv6-guard steward missing from Status()")
+		return model.StewardStatus{}
+	}
+
+	// No rules -> ready.
+	if got := findV6(); got.State != "ready" {
+		t.Fatalf("empty rules state = %q, want ready", got.State)
+	}
+
+	// Persist enabled rule without ip6tables applied -> degraded.
+	rule := config.IPv6Rule{ID: "nas", Name: "NAS", Suffix: "::1234", Ports: []int{443}, Proto: "tcp", Enabled: true}
+	if err := a.store.Update(func(c *config.Config) error { c.IPv6 = []config.IPv6Rule{rule}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := findV6(); got.State != "degraded" {
+		t.Fatalf("unapplied enabled rule state = %q, want degraded", got.State)
+	}
+
+	// Reconcile repairs missing ip6tables chain -> active.
+	a.ip6 = stewards.NewIPv6Guard(&fakeCmdRunner{})
+	a.reconcileIPv6(t.Context())
+	if got := findV6(); got.State != "active" {
+		t.Fatalf("after reconcile state = %q (%q), want active", got.State, got.Summary)
+	}
+
+	// Runner error -> degraded.
+	a.ip6 = stewards.NewIPv6Guard(&errIPv6Runner{err: errors.New("ip6tables failed")})
+	a.reconcileIPv6(t.Context())
+	if got := findV6(); got.State != "degraded" {
+		t.Fatalf("after failed reconcile state = %q, want degraded", got.State)
+	}
+}
+
+type errIPv6Runner struct{ err error }
+
+func (r *errIPv6Runner) Run(context.Context, string, ...string) ([]byte, []byte, error) {
+	return nil, nil, r.err
+}
+
+func TestStartupLANSyncAndDiagnosticsFields(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	runDir := filepath.Join(tmp, "run")
+	pluginDir := filepath.Join(tmp, "plugins")
+
+	// Simulate user changing router LAN gateway from default 192.168.5.1/24 to 192.168.10.23/24 (AP/bridge or custom subnet).
+	a, err := New(Options{
+		ConfigPath:      cfgPath,
+		RuntimeDir:      runDir,
+		PluginDir:       pluginDir,
+		PluginConfigDir: filepath.Join(tmp, "plugin-cfg"),
+		Plane:           &fakePlane{},
+		FreeSpace:       func(string) (int64, error) { return 16 << 20, nil },
+		LANProbe: func(iface string) (string, string, bool) {
+			return "192.168.10.23", "192.168.10.0/24", true
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	gotCfg := a.Store().Get()
+	if gotCfg.Dataplane.BindAddress != "192.168.10.23" || gotCfg.Dataplane.LanCIDR != "192.168.10.0/24" {
+		t.Fatalf("synced Dataplane = (%q, %q), want (192.168.10.23, 192.168.10.0/24)",
+			gotCfg.Dataplane.BindAddress, gotCfg.Dataplane.LanCIDR)
+	}
+	if a.pluginIP.String() != "192.168.10.23" {
+		t.Fatalf("pluginIP = %q, want 192.168.10.23", a.pluginIP.String())
+	}
+
+	// Export diagnostics and verify runtime_total_bytes + live_br_cidr + mismatch detection.
+	diag, err := a.ExportDiagnostics(t.Context(), false)
+	if err != nil {
+		t.Fatalf("ExportDiagnostics: %v", err)
+	}
+	if !strings.Contains(diag.Content, `"runtime_total_bytes"`) {
+		t.Fatalf("diagnostics missing runtime_total_bytes:\n%s", diag.Content)
+	}
+	if !strings.Contains(diag.Content, `"live_br_cidr": "192.168.10.0/24"`) || !strings.Contains(diag.Content, `"live_lan_mismatch": false`) {
+		t.Fatalf("diagnostics missing live_br_cidr / live_lan_mismatch=false:\n%s", diag.Content)
+	}
+
+	// Public WAN IP on bridge must be rejected (never open SecGuard to public subnet).
+	tmp2 := t.TempDir()
+	a2, err := New(Options{
+		ConfigPath:      filepath.Join(tmp2, "config.json"),
+		RuntimeDir:      filepath.Join(tmp2, "run"),
+		PluginDir:       filepath.Join(tmp2, "plugins"),
+		PluginConfigDir: filepath.Join(tmp2, "plugin-cfg"),
+		Plane:           &fakePlane{},
+		FreeSpace:       func(string) (int64, error) { return 16 << 20, nil },
+		LANProbe: func(iface string) (string, string, bool) {
+			return "203.0.113.10", "203.0.113.0/24", true
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(public): %v", err)
+	}
+	if got := a2.Store().Get().Dataplane.LanCIDR; got != "192.168.5.0/24" {
+		t.Fatalf("public IP unexpectedly changed LanCIDR to %q", got)
+	}
+}
+
+func TestTrimDaemonLogFileRotatesAndResetsAppendFD(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "daemon.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// Write 600 KiB with a distinct tail marker.
+	prefix := bytes.Repeat([]byte("A"), 590<<10)
+	tailMarker := []byte("TAIL-MARKER-END\n")
+	if _, err := f.Write(prefix); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(tailMarker); err != nil {
+		t.Fatal(err)
+	}
+
+	if !trimDaemonLogFile(logPath, daemonLogMaxBytes, daemonLogKeepBytes) {
+		t.Fatal("expected trimDaemonLogFile to rotate oversized daemon.log")
+	}
+	prev, err := os.ReadFile(logPath + ".prev")
+	if err != nil {
+		t.Fatalf("read daemon.log.prev: %v", err)
+	}
+	if int64(len(prev)) != daemonLogKeepBytes || !bytes.HasSuffix(prev, tailMarker) {
+		t.Fatalf("daemon.log.prev size=%d suffixOK=%v", len(prev), bytes.HasSuffix(prev, tailMarker))
+	}
+	// Subsequent write via existing O_APPEND fd must start at offset 0 (no sparse hole).
+	if _, err := f.WriteString("fresh-line\n"); err != nil {
+		t.Fatal(err)
+	}
+	live, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(live) != "fresh-line\n" {
+		t.Fatalf("post-truncate O_APPEND content = %q, want %q", string(live), "fresh-line\n")
+	}
+	// Under limit -> no-op.
+	if trimDaemonLogFile(logPath, daemonLogMaxBytes, daemonLogKeepBytes) {
+		t.Fatal("small daemon.log must not rotate")
 	}
 }

@@ -58,6 +58,10 @@ type Options struct {
 	// Plane overrides the iptables engine.  Production leaves it nil; tests
 	// inject a fake so no real kernel is touched.
 	Plane Plane
+	// ConntrackPath/ConntrackAcctPath override /proc/net/nf_conntrack and
+	// /proc/sys/net/netfilter/nf_conntrack_acct (tests).
+	ConntrackPath     string
+	ConntrackAcctPath string
 	// PluginDecompressor overrides payload.xz extraction (tests).
 	PluginDecompressor Decompressor
 	// PluginDir/PluginConfigDir override the on-flash plugin locations.  They
@@ -78,6 +82,7 @@ type Options struct {
 	UpdateHealthCheck       func(context.Context) error
 	UpdateCheckInitialDelay time.Duration
 	UpdateCheckInterval     time.Duration
+	AutoUpdateTickInterval  time.Duration
 	FreeSpace               func(string) (int64, error)
 	RuntimeFreeSpace        func(string) (int64, error)
 	// RuntimeTmpfsGrow/MemAvailable let tests fake the temporary tmpfs cap
@@ -105,6 +110,9 @@ type Options struct {
 	// Doctor seams keep the one-click doctor 100% offline in unit tests.
 	DoctorDial func(context.Context, string, time.Duration) error
 	DoctorDNS  func(context.Context) ([]string, error)
+	// LANProbe overrides live br0 IPv4/CIDR detection (tests). Production leaves
+	// it nil and probes the OS bridge interface only when Plane is nil.
+	LANProbe func(iface string) (bindAddr, lanCIDR string, ok bool)
 	// StockTune overrides the stock system telemetry/tuning engine (tests).
 	StockTune *stocktune.Engine
 	// StockWeb overrides the local stock :80 web admin service (tests).
@@ -133,44 +141,71 @@ type Plane interface {
 
 // App is the production daemon.
 type App struct {
-	pluginIP       netip.Addr
-	events         timeline.Log
-	automation     automationState
-	opts           Options
-	plat           platform.Adapter
-	builtinBoxPath string
-	builtinApplets []string
-	usbProbe       usbProbeCacheEntry
-	usbLog         usbLogState
-	log            *log.Logger
-	store          *config.Store
-	dp             Plane
-	dns            *dnsguard.Server
-	devs           *stewards.DeviceRegistry
-	mon            *stewards.Monitor
-	links          stewards.LinkMeter
-	devTraffic     *stewards.DeviceTrafficLedger
-	devTrafficPath string
-	devTrafficMu   sync.Mutex
-	devTrafficSave time.Time
-	telemetry      *stewards.TelemetryStore
-	teleState      telemetryRuntimeState
-	ip6NeighRunner func(context.Context) ([]byte, error)
-	sysCmdRunner   netcap.CmdRunner
-	dualWANDNS     *stewards.DualWANDNSObserver
-	dualWANRouteMu sync.Mutex
-	dualWANRoute   stewards.DualWANDNSRoute
-	vendor         *stewards.VendorOrch
-	notify         *stewards.Center
-	sec            *stewards.SecGuard
-	wol            *stewards.WOLPro
-	ip6            *stewards.IPv6Guard
-	sidestore      *stewards.SideStoreReflector
-	mesh           *stewards.MeshObserver
-	pluginHost     pluginHost
-	stock          *stocktune.Engine
-	stockWebMu     sync.Mutex
-	stockWeb       *stockweb.Service
+	pluginIP        netip.Addr
+	events          timeline.Log
+	automation      automationState
+	opts            Options
+	plat            platform.Adapter
+	builtinBoxPath  string
+	builtinApplets  []string
+	usbProbe        usbProbeCacheEntry
+	usbLog          usbLogState
+	log             *log.Logger
+	store           *config.Store
+	dp              Plane
+	dns             *dnsguard.Server
+	devs            *stewards.DeviceRegistry
+	mon             *stewards.Monitor
+	links           stewards.LinkMeter
+	devTraffic      *stewards.DeviceTrafficLedger
+	devTrafficPath  string
+	devTrafficMu    sync.Mutex
+	devTrafficSave  time.Time
+	wanDailyPath    string
+	wanDailyMu      sync.Mutex
+	wanDailyDone    bool
+	wanAcct         *stewards.WANAccounting
+	wanAcctMu       sync.Mutex
+	wanAcctClosed   bool
+	wanAcctCancel   context.CancelFunc
+	wanAcctDone     chan struct{}
+	wanAcctLastErr  string
+	wanLastWANRx    uint64
+	wanLastWANTx    uint64
+	wanLastWANIface string
+	wanLastWANAt    time.Time
+	wanLastScanAt   time.Time
+	wanWANSeen      bool
+	wanClamped      bool
+	wanLastClampLog time.Time
+	wanAcctStatMu   sync.Mutex
+	wanAcctAttrRx   uint64
+	wanAcctAttrTx   uint64
+	wanAcctUnattrRx uint64
+	wanAcctUnattrTx uint64
+	lanSetMu        sync.Mutex
+	lanSetAt        time.Time
+	lanSetIPs       map[string]struct{}
+	lanSetPrefix    netip.Prefix
+	lanSetHasPrefix bool
+	telemetry       *stewards.TelemetryStore
+	teleState       telemetryRuntimeState
+	ip6NeighRunner  func(context.Context) ([]byte, error)
+	sysCmdRunner    netcap.CmdRunner
+	dualWANDNS      *stewards.DualWANDNSObserver
+	dualWANRouteMu  sync.Mutex
+	dualWANRoute    stewards.DualWANDNSRoute
+	vendor          *stewards.VendorOrch
+	notify          *stewards.Center
+	sec             *stewards.SecGuard
+	wol             *stewards.WOLPro
+	ip6             *stewards.IPv6Guard
+	sidestore       *stewards.SideStoreReflector
+	mesh            *stewards.MeshObserver
+	pluginHost      pluginHost
+	stock           *stocktune.Engine
+	stockWebMu      sync.Mutex
+	stockWeb        *stockweb.Service
 
 	hwMu        sync.Mutex
 	hwRefreshMu sync.Mutex // prevents concurrent 2s subprocess probes without blocking hwMu readers
@@ -196,16 +231,19 @@ type App struct {
 	// Lock hierarchy: usbBackupMu / snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu -> dnsSyncMu -> leaf locks.
 	// Code holding dnsSyncMu must never acquire modeMu. Code holding modeMu
 	// must never acquire pluginHost.mu or m.mu.
-	modeMu       sync.Mutex
-	dnsSyncMu    sync.Mutex
-	pauseMu      sync.RWMutex
-	temporary    map[string]time.Time
-	accessDirty  bool // protected by modeMu; true when ZTEPLUS_PAUSED may be out of sync
-	ip6Mu        sync.Mutex
-	manualMu     sync.Mutex
-	safeMode     atomic.Bool
-	adblockErrMu sync.RWMutex
-	adblockLast  string
+	modeMu           sync.Mutex
+	dnsSyncMu        sync.Mutex
+	pauseMu          sync.RWMutex
+	temporary        map[string]time.Time
+	accessDirty      bool // protected by modeMu; true when ZTEPLUS_PAUSED may be out of sync
+	ip6Mu            sync.Mutex
+	manualMu         sync.Mutex
+	safeMode         atomic.Bool
+	powerStopping    atomic.Bool
+	powerMaintMu     sync.Mutex
+	powerMaintUnlock func()
+	adblockErrMu     sync.RWMutex
+	adblockLast      string
 
 	feeds                       [2]feed // slot 1 holds primary adblock feed
 	ads                         adStore
@@ -249,19 +287,21 @@ type App struct {
 
 	// Shared scratch peaks. Never block waiting for this lock: a slow
 	// upload can own it before entering the plugin lifecycle lock.
-	packageWork         sync.Mutex
-	updateOpMu          sync.Mutex
-	updateMu            sync.Mutex
-	updatePending       *updatePending
-	updatePendingFlag   atomic.Bool
-	updateLastCheck     *server.UpdateCheck
-	updateLastCheckErr  string
-	updateTmpfsGrowNote string
-	updateCheckGen      uint64
-	updateCheckCancel   context.CancelFunc
-	updateHealthCheck   func(context.Context) error
-	updateRestartHook   func()
-	updateStopHook      func()
+	packageWork          sync.Mutex
+	updateOpMu           sync.Mutex
+	updateMu             sync.Mutex
+	updatePending        *updatePending
+	updatePendingFlag    atomic.Bool
+	updateLastCheck      *server.UpdateCheck
+	updateLastCheckErr   string
+	updateTmpfsGrowNote  string
+	updateCheckGen       uint64
+	updateCheckCancel    context.CancelFunc
+	updateHealthCheck    func(context.Context) error
+	updateRestartHook    func()
+	updateStopHook       func()
+	autoUpdateRunning    bool
+	autoUpdateLastWindow string
 
 	dpEngineFailed atomic.Bool
 	dpEngineErrMu  sync.RWMutex
@@ -422,9 +462,16 @@ func New(opts Options) (*App, error) {
 	a.devTraffic = stewards.NewDeviceTrafficLedger(a.now, 30)
 	a.devTraffic.SetClockSuspect(a.telemetryClockSuspect)
 	a.devTrafficPath = filepath.Join(filepath.Dir(store.Path()), "device-traffic.json.gz")
+	a.wanDailyPath = filepath.Join(filepath.Dir(store.Path()), "wan-daily.json")
 	if err := a.devTraffic.Load(a.devTrafficPath); err != nil {
 		a.log.Printf("device traffic ledger load skipped: %v", err)
 	}
+	a.wanAcct = stewards.NewWANAccounting(stewards.WANAccountingOptions{
+		ProcPath:    opts.ConntrackPath,
+		AcctPath:    opts.ConntrackAcctPath,
+		MarkerPath:  filepath.Join(cfg.RuntimeDir, "conntrack-acct-owned"),
+		IsLANClient: a.isLANClientAddr,
+	})
 	a.telemetry = stewards.NewTelemetryStore(a.hw.Tier, a.now)
 	a.links.OnDelta = func(mac string, rxBytes, txBytes uint64, source string, at time.Time) {
 		if a.devTraffic != nil && a.devTraffic.RecordDelta(mac, rxBytes, txBytes, source, at) {
@@ -446,6 +493,7 @@ func New(opts Options) (*App, error) {
 	if err := a.recoverRestore(); err != nil {
 		return nil, err
 	}
+	a.reconcileStartupLAN(&cfg)
 	bindAddr := cfg.Dataplane.EffectiveBindAddress()
 	realDNSPort := cfg.DNS.EffectiveRealDNSPort()
 	if opts.Plane != nil {
@@ -583,6 +631,16 @@ func New(opts Options) (*App, error) {
 			Now:      a.now,
 		})
 	}
+	// Enable optional per-connection WAN accounting only after all fallible
+	// initialization steps succeed so a New() failure can never strand
+	// nf_conntrack_acct=1 on the router.
+	if cfg.Traffic.WANBreakdown && a.wanAcct != nil {
+		if err := a.wanAcct.Enable(); err != nil {
+			a.log.Printf("wan breakdown: %v (falling back to total-traffic accounting)", err)
+		} else {
+			a.log.Printf("wan breakdown: enabled per-connection WAN accounting")
+		}
+	}
 	return a, nil
 }
 
@@ -654,6 +712,34 @@ func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
 	} else if patched {
 		a.log.Printf("devheal: patched legacy /Plugin/ssh32/start.sh to preserve factory /dev nodes on reboot")
 	}
+	if startPatched, startErr := platform.PatchLegacyPluginStartWrapper(
+		"/Plugin/apps/zteplus/start.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	); startErr != nil {
+		a.log.Printf("devheal: patch /Plugin/apps/zteplus/start.sh skipped: %v", startErr)
+	} else if startPatched {
+		a.log.Printf("devheal: patched legacy /Plugin/apps/zteplus/start.sh to detach init.sh and avoid blocking PluginInfo/pc on boot")
+	}
+	if sshWrapPatched, sshWrapErr := platform.PatchLegacySSHStartWrapper(
+		"/Plugin/apps/ssh32/start.sh",
+		"/Plugin/ssh32/start.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	); sshWrapErr != nil {
+		a.log.Printf("devheal: patch /Plugin/apps/ssh32/start.sh skipped: %v", sshWrapErr)
+	} else if sshWrapPatched {
+		a.log.Printf("devheal: patched legacy /Plugin/apps/ssh32/start.sh to detach pre-v2.3.7 60s wait loop on boot")
+	}
+	if initPatched, initErr := platform.PatchLegacyInitTmpfsScript(
+		"/Plugin/apps/zteplus/init.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	); initErr != nil {
+		a.log.Printf("devheal: patch /Plugin/apps/zteplus/init.sh skipped: %v", initErr)
+	} else if initPatched {
+		a.log.Printf("devheal: patched legacy /Plugin/apps/zteplus/init.sh tmpfs ceiling (32m/96m/128m, takes effect after reboot)")
+	}
 }
 
 func (a *App) recheckStockDevAfterBoot(ctx context.Context, delay time.Duration) {
@@ -701,16 +787,35 @@ func resolveStartupWANPort(fs hwprofile.FSReader, dp config.DataplaneConfig, por
 		if hwprofile.ApplyWANPort(ports, port) {
 			return port, "config", ""
 		}
-		return origWAN, "ignored", port
+		ignored = port
 	}
 	if detected, ok := hwprofile.DetectBridgeWANPort(fs, dp.BrIface, ports); ok && hwprofile.ApplyWANPort(ports, detected) {
-		return detected, "bridge", ""
+		return detected, "bridge", ignored
 	}
 	if origWAN != "" && hwprofile.IsBridgeMember(fs, dp.BrIface, origWAN) {
 		hwprofile.ClearWANPort(ports)
-		return "", "unverified", ""
+		return "", "unverified", ignored
+	}
+	if ignored != "" {
+		return origWAN, "ignored", ignored
 	}
 	return origWAN, "", ""
+}
+
+// Automatic SR7420 accounting must be able to recover after starting with an
+// incomplete bridge. Keep the firmware declaration for capability probing only.
+func configureWANPorts(fs hwprofile.FSReader, dp config.DataplaneConfig, hw *hwprofile.Profile) (wan, source, ignored string) {
+	if hw.EnableLiveWAN(fs, dp.BrIface, dp.WanPort) {
+		if wan := hwprofile.WANPortName(hw.Ports); wan != "" {
+			return wan, "bridge", ""
+		}
+		return "", "unverified", ""
+	}
+	wan, source, ignored = resolveStartupWANPort(fs, dp, hw.Ports)
+	if source == "unverified" {
+		hw.ExplicitWANPort = false
+	}
+	return
 }
 
 // Start brings the daemon up in the mandated order.
@@ -737,7 +842,11 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 		a.hwMu.Unlock()
 
 		origWAN := hwprofile.WANPortName(hw.Ports)
-		activeWAN, source, ignored := resolveStartupWANPort(nil, cfg.Dataplane, hw.Ports)
+		silkLoaded := hwprofile.LoadPortSilk(ctx, commandRunner{}, hw.Ports, origWAN)
+		activeWAN, source, ignored := configureWANPorts(nil, cfg.Dataplane, &hw)
+		if ignored != "" {
+			a.log.Printf("dataplane: wan_port %q ignored (not a mapped switch port)", ignored)
+		}
 		switch source {
 		case "config":
 			a.log.Printf("dataplane: WAN port accounting pinned to %s", activeWAN)
@@ -747,26 +856,32 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 					activeWAN, firstNonEmpty(strings.TrimSpace(cfg.Dataplane.BrIface), "br0"), firstNonEmpty(origWAN, "unset"))
 			}
 		case "unverified":
-			hw.ExplicitWANPort = false
-			a.log.Printf("dataplane: declared WAN port %s is bridged in %s without a unique uplink; falling back to logical WAN counters",
+			a.log.Printf("dataplane: cannot verify a unique physical WAN (declared %s, bridge %s); falling back to logical WAN counters",
 				origWAN, firstNonEmpty(strings.TrimSpace(cfg.Dataplane.BrIface), "br0"))
-		case "ignored":
-			a.log.Printf("dataplane: wan_port %q ignored (not a mapped switch port)", ignored)
 		}
-		if activeWAN != origWAN || source == "unverified" {
+		if hw.UsesBridgePorts() || activeWAN != origWAN || source == "unverified" || silkLoaded {
 			a.hwMu.Lock()
-			a.hw.Ports = slices.Clone(hw.Ports)
-			a.hw.ExplicitWANPort = hw.ExplicitWANPort
+			a.hw = hw
 			a.hwMu.Unlock()
 		}
 		if activeWAN != "" {
 			a.devs.SetWANPort(activeWAN)
 			a.links.SetWANPort(activeWAN)
 		}
+		if silk := hwprofile.PortSilkMap(hw.Ports); len(silk) > 0 {
+			a.devs.SetPortSilk(silk)
+		}
 
 		a.mon.Switch = stewards.NewZTESwitchStats(hw, commandRunner{})
 		a.links.Switch = a.mon.Switch
+		if hw.UsesBridgePorts() {
+			a.devs.SetSwitchStats(a.mon.Switch)
+		}
 		if a.mon.Switch != nil {
+			if mode := a.mon.Switch.Mode(); mode != "" {
+				swWAN, _ := a.mon.Switch.Mapping()
+				a.log.Printf("dataplane: hardware switch counters active (mode=%s wan=%s)", mode, firstNonEmpty(swWAN, activeWAN))
+			}
 			go a.mon.Switch.WatchPortSpeeds(daemonCtx)
 		}
 		go a.recheckStockDevAfterBoot(daemonCtx, 30*time.Second)
@@ -793,9 +908,15 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	}
 	// 5. Discover clients for the first telemetry sample.
 	devs, discoveredAt := a.discoverDevices()
-	// Prime the first telemetry sample immediately so /status reports WAN and
-	// estimated device rates without waiting for the background ticker.
+	// Prime dual-WAN metadata and the first telemetry sample immediately so
+	// /status reports WAN and estimated device rates before background loops.
+	a.mon.RefreshDualWAN(ctx)
 	a.mon.Tick()
+	// 5b. Restore today's WAN counters saved by a previous process on the same
+	// day, reconstructed against the WAN interface counters (which keep
+	// running across daemon restarts), so a hot update or restart does not
+	// reset the 今日 figures.
+	a.restoreWANDaily()
 	a.publishWANEvent(a.mon.WAN())
 	a.applyDeviceTraffic(devs, true, discoveredAt)
 	if a.opts.Plane == nil {
@@ -806,9 +927,11 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 
 		// Reapply persisted IPv6 suffix allow rules (ip6tables is empty after boot).
 		if len(cfg.IPv6) > 0 {
+			a.ip6Mu.Lock()
 			if err := a.ip6.Apply(ctx, cfg.IPv6); err != nil {
 				a.log.Printf("ipv6 guard: %v", err)
 			}
+			a.ip6Mu.Unlock()
 		}
 	}
 	if cfg.SideStore.Enabled && a.sidestore != nil {
@@ -837,7 +960,20 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 
 	// 7. Background loops.
 	go a.automationLoop(ctx)
+	a.mon.StartDualWANWatcher(ctx)
 	go a.monitorLoop(ctx)
+	a.wanAcctMu.Lock()
+	if !a.wanAcctClosed && a.wanAcctDone == nil {
+		wanCtx, wanCancel := context.WithCancel(ctx)
+		wanDone := make(chan struct{})
+		a.wanAcctCancel = wanCancel
+		a.wanAcctDone = wanDone
+		go func() {
+			defer close(wanDone)
+			a.wanAccountLoop(wanCtx)
+		}()
+	}
+	a.wanAcctMu.Unlock()
 	go a.deviceLoop(ctx)
 	go a.feedLoop(ctx)
 	go a.reconcileLoop(ctx)
@@ -865,11 +1001,57 @@ func (a *App) clockStartup(ctx context.Context) clock.StartupResult {
 	return res
 }
 
+// PreparePowerAction validates that no control-plane flash update, pending
+// trial update, or companion SSH maintenance lock is active, latches
+// powerStopping and pluginHost.restarting so new flash transactions and
+// background plugin launches are rejected, and records a timeline event before
+// a service restart or full router reboot.
+func (a *App) PreparePowerAction(action string) error {
+	if action != "restart" && action != "reboot" {
+		return errors.New("不支持的系统电源操作")
+	}
+	unlockMaint, err := a.beginPackageMaintenance()
+	if err != nil {
+		return err
+	}
+	if !a.updateOpMu.TryLock() {
+		unlockMaint()
+		return errors.New("正在执行系统更新，请稍后再试")
+	}
+	if a.UpdatePending() {
+		a.updateOpMu.Unlock()
+		unlockMaint()
+		return errors.New("新版本正在试运行中，请先确认保留或回退后再重启")
+	}
+	if !a.powerStopping.CompareAndSwap(false, true) {
+		a.updateOpMu.Unlock()
+		unlockMaint()
+		return errors.New("系统正在重启中，请勿重复操作")
+	}
+	a.powerMaintMu.Lock()
+	a.powerMaintUnlock = unlockMaint
+	a.powerMaintMu.Unlock()
+	a.updateOpMu.Unlock()
+	a.pluginHost.restarting.Store(true)
+	a.recordEvent("system."+action, "pending")
+	return nil
+}
+
 // Close tears everything down in reverse order, always returning to stock.
 func (a *App) Close(ctx context.Context) error {
 	var first error
 	a.closeOnce.Do(func() {
 		a.pluginHost.closing.Store(true)
+		a.wanAcctMu.Lock()
+		a.wanAcctClosed = true
+		wanCancel := a.wanAcctCancel
+		wanDone := a.wanAcctDone
+		a.wanAcctCancel = nil
+		a.wanAcctDone = nil
+		a.wanAcctMu.Unlock()
+		if wanCancel != nil {
+			wanCancel()
+		}
 		if cancel := a.pluginHost.bootCancel.Load(); cancel != nil {
 			(*cancel)()
 		}
@@ -961,7 +1143,28 @@ func (a *App) Close(ctx context.Context) error {
 		if a.telemetry != nil {
 			a.telemetry.Flush()
 		}
+		if wanDone != nil {
+			select {
+			case <-wanDone:
+			case <-ctx.Done():
+			}
+		}
+		a.wanAcctMu.Lock()
+		if a.wanAcct != nil {
+			if err := a.wanAcct.Disable(); err != nil && first == nil {
+				first = err
+			}
+		}
+		a.wanAcctMu.Unlock()
 		a.saveDeviceTraffic(true)
+		a.saveWANDaily()
+		a.powerMaintMu.Lock()
+		unlockMaint := a.powerMaintUnlock
+		a.powerMaintUnlock = nil
+		a.powerMaintMu.Unlock()
+		if unlockMaint != nil {
+			unlockMaint()
+		}
 	})
 	return first
 }
@@ -993,7 +1196,12 @@ func (a *App) DeviceTraffic(days int, includeDaily bool) stewards.DeviceTrafficR
 		days = 7
 	}
 	wanRx, wanTx, wanComplete := a.windowWANTotals(days)
-	return a.devTraffic.ReportWithWANCoverage(days, a.Devices(), cfg.PCDN.RatioThreshold, cfg.PCDN.MinUploadMiB, includeDaily, wanRx, wanTx, wanComplete)
+	rep := a.devTraffic.ReportWithWANCoverage(days, a.Devices(), cfg.PCDN.RatioThreshold, cfg.PCDN.MinUploadMiB, includeDaily, wanRx, wanTx, wanComplete)
+	if a.wanAcct != nil {
+		st := a.wanBreakdownStatus()
+		rep.WANBreakdown = &st
+	}
+	return rep
 }
 
 // MarkDeviceTrafficExported records a manual export timestamp and persists the
@@ -1004,6 +1212,30 @@ func (a *App) MarkDeviceTrafficExported() {
 	}
 	a.devTraffic.MarkExported(a.now())
 	a.saveDeviceTraffic(false)
+}
+
+// ClearDeviceTraffic manually clears accumulated per-device traffic data on
+// user request (for example after counter anomalies poisoned the ledger) and
+// persists the compacted ledger immediately. scope "wan" zeroes only the
+// WAN split fields and keeps the total ledger; scope "all" removes every
+// matching day entry. days 0 clears the whole retention window; days n>0
+// restricts clearing to the last n calendar days including today.
+func (a *App) ClearDeviceTraffic(scope string, days int) (int, error) {
+	if scope != "wan" && scope != "all" {
+		return 0, errors.New("scope 仅支持 wan（仅外网拆分）或 all（全部累计）")
+	}
+	if days < 0 || days > 30 {
+		return 0, errors.New("days 取值 0（全部保留天数）或 1..30")
+	}
+	if a.devTraffic == nil {
+		return 0, errors.New("设备流量账本未启用")
+	}
+	cleared := a.devTraffic.ClearTraffic(scope, days)
+	if cleared > 0 {
+		a.saveDeviceTraffic(true)
+	}
+	a.log.Printf("device traffic: manually cleared scope=%s days=%d entries=%d", scope, days, cleared)
+	return cleared, nil
 }
 
 // SecGuard exposes the security steward for the daemon's 30 s loop.
@@ -1543,7 +1775,7 @@ func (a *App) applyDeviceTraffic(devs []model.Device, discovery bool, discovered
 	}
 	if a.links.Switch != nil && a.mesh != nil {
 		fetchMesh()
-		stewards.ApplyDeviceLinkMeta(devs, meshLinks)
+		a.devs.ApplyDeviceLinkMeta(devs, meshLinks)
 	}
 	a.devs.PrepareTrafficSample(devs)
 	a.links.Sample(devs, commandRunner{})
@@ -1558,7 +1790,7 @@ func (a *App) applyDeviceTraffic(devs []model.Device, discovery bool, discovered
 		if d.Online && !d.Internal && (discovery || d.RateSource == "") {
 			if a.mesh != nil {
 				fetchMesh()
-				stewards.ApplyDeviceLinkMeta(devs, meshLinks)
+				a.devs.ApplyDeviceLinkMeta(devs, meshLinks)
 				appliedPost = true
 			}
 			devs = a.mon.EstimateDevices(devs)
@@ -1566,7 +1798,7 @@ func (a *App) applyDeviceTraffic(devs []model.Device, discovery bool, discovered
 		}
 	}
 	if a.mesh != nil && meshLinks != nil && !appliedPost {
-		stewards.ApplyDeviceLinkMeta(devs, meshLinks)
+		a.devs.ApplyDeviceLinkMeta(devs, meshLinks)
 	}
 	a.devs.SetTrafficWithLinks(devs, meshLinks)
 	if discovery {
@@ -1712,6 +1944,7 @@ func (a *App) reconcileLoop(ctx context.Context) {
 					a.raiseAlert(model.Alert{ID: "reconcile", Level: "warn", Code: "dataplane_reconcile", Message: err.Error()})
 				}
 				a.syncAccess(ctx, false)
+				a.reconcileIPv6(ctx)
 				if a.sidestore != nil {
 					if err := a.sidestore.Reconcile(ctx); err != nil {
 						a.log.Printf("sidestore reconcile: %v", err)
@@ -1782,6 +2015,7 @@ func (a *App) raiseAlert(al model.Alert) {
 }
 
 func (a *App) publishTelemetry(s model.TrafficSample) {
+	a.restoreWANDaily()
 	a.publishWANEvent(a.mon.WAN())
 	a.recordTelemetrySample(s)
 	a.teleMu.Lock()
@@ -2294,6 +2528,56 @@ func (a *App) secGuardSteward() model.StewardStatus {
 	return st
 }
 
+func (a *App) reconcileIPv6(ctx context.Context) {
+	if a.ip6 == nil {
+		return
+	}
+	a.ip6Mu.Lock()
+	defer a.ip6Mu.Unlock()
+	repaired, err := a.ip6.Reconcile(ctx, a.store.Get().IPv6)
+	if err != nil {
+		a.log.Printf("ipv6 guard reconcile: %v", err)
+	} else if repaired {
+		a.log.Printf("ipv6 guard: restored ip6tables allow rules")
+	}
+}
+
+func (a *App) ipv6GuardSteward(cfg config.Config) model.StewardStatus {
+	st := model.StewardStatus{ID: "ipv6-guard", Name: "IPv6 端口放行", Enabled: true}
+	enabled := 0
+	for _, r := range cfg.IPv6 {
+		if r.Enabled {
+			enabled++
+		}
+	}
+	if enabled == 0 {
+		st.State = "ready"
+		return st
+	}
+	if a.dpEngineFailed.Load() {
+		st.State = "degraded"
+		st.Summary = "防火墙引擎校验失败，IPv6 放行未生效"
+		return st
+	}
+	if a.ip6 == nil {
+		st.State = "degraded"
+		return st
+	}
+	if a.ip6.LastError() != "" {
+		st.State = "degraded"
+		st.Summary = "规则应用失败，巡检将自动重试"
+		return st
+	}
+	if !a.ip6.Installed() {
+		st.State = "degraded"
+		st.Summary = "规则尚未生效，等待巡检自动恢复"
+		return st
+	}
+	st.State = "active"
+	st.Summary = fmt.Sprintf("%d 条放行规则生效中", enabled)
+	return st
+}
+
 // Status implements server.Backend.
 func (a *App) Status() model.Status {
 	cfg := a.store.Get()
@@ -2319,7 +2603,7 @@ func (a *App) Status() model.Status {
 			SafeMode: safe,
 		},
 		WAN:     a.mon.WAN(),
-		Mesh:    a.mesh.Snapshot(),
+		Mesh:    a.meshTopology(cfg),
 		Adblock: a.adblockStatus(cfg),
 		Devices: a.devs.Summary(),
 		Plugins: a.pluginSummaryFor(cfg),
@@ -2331,7 +2615,7 @@ func (a *App) Status() model.Status {
 			{ID: "vendor-orch", Name: "UU/玩辰共存", Enabled: true, State: vendorState},
 			{ID: "notify-center", Name: "通知中心", Enabled: true, State: "ready"},
 			{ID: "home-ha-bridge", Name: "Home Assistant", Enabled: true, State: "ready"},
-			{ID: "ipv6-guard", Name: "IPv6 端口放行", Enabled: true, State: "ready"},
+			a.ipv6GuardSteward(cfg),
 			{ID: "wol-pro", Name: "网络唤醒", Enabled: true, State: "ready"},
 		},
 		Alerts:     a.alerts.Tail(10),
@@ -2357,6 +2641,9 @@ func (a *App) storageStatus(cfg config.Config) model.StorageStatus {
 	}
 	if free, err := util.FreeSpace(cfg.RuntimeDir); err == nil {
 		st.RuntimeFreeBytes = free
+	}
+	if total, err := util.TotalSpace(cfg.RuntimeDir); err == nil {
+		st.RuntimeTotalBytes = total
 	}
 	a.storageMu.Lock()
 	defer a.storageMu.Unlock()
@@ -2521,6 +2808,127 @@ func resolveStockRouterIP(brIface, bindAddr, lanCIDR string) string {
 	return ""
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPrivateOrCGNATv4(addr netip.Addr) bool {
+	if !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+		return false
+	}
+	return addr.IsPrivate() || cgnatPrefix.Contains(addr)
+}
+
+// detectLiveLAN inspects the bridge interface (e.g. br0) for its active private
+// or CGNAT IPv4 address and subnet CIDR. Public/link-local/host(/32) addresses
+// are ignored so SecGuard and LAN dataplane rules never open to a WAN subnet.
+func detectLiveLAN(brIface string) (bindAddr, lanCIDR string, ok bool) {
+	ifaceName := strings.TrimSpace(brIface)
+	if ifaceName == "" {
+		ifaceName = "br0"
+	}
+	ifc, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return "", "", false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return "", "", false
+	}
+	var fallbackBind, fallbackCIDR string
+	for _, a := range addrs {
+		ipNet, isNet := a.(*net.IPNet)
+		if !isNet {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		addr, addrOK := netip.AddrFromSlice(ip4)
+		if !addrOK || !isPrivateOrCGNATv4(addr) {
+			continue
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 || ones < 8 || ones > 30 {
+			continue
+		}
+		cidr := netip.PrefixFrom(addr, ones).Masked().String()
+		if addr.IsPrivate() {
+			return addr.String(), cidr, true
+		}
+		if fallbackBind == "" {
+			fallbackBind, fallbackCIDR = addr.String(), cidr
+		}
+	}
+	if fallbackBind != "" {
+		return fallbackBind, fallbackCIDR, true
+	}
+	return "", "", false
+}
+
+func (a *App) probeLiveLAN(brIface string) (string, string, bool) {
+	var bindAddr, lanCIDR string
+	var ok bool
+	if a.opts.LANProbe != nil {
+		bindAddr, lanCIDR, ok = a.opts.LANProbe(brIface)
+	} else if a.opts.Plane == nil {
+		bindAddr, lanCIDR, ok = detectLiveLAN(brIface)
+	}
+	if !ok {
+		return "", "", false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(bindAddr))
+	if err != nil || !isPrivateOrCGNATv4(addr) {
+		return "", "", false
+	}
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(lanCIDR))
+	if err != nil || !pfx.Addr().Is4() || pfx.Bits() < 8 || pfx.Bits() > 30 || !pfx.Contains(addr) {
+		return "", "", false
+	}
+	return addr.String(), pfx.Masked().String(), true
+}
+
+// reconcileStartupLAN follows the live br0 IPv4/CIDR when the user has changed
+// the router LAN subnet or switched to AP/bridge mode after installing ZTEPlus.
+// It performs zero disk writes when the configured subnet already matches, and
+// respects the persistent flash headroom floor before updating config.json.
+func (a *App) reconcileStartupLAN(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	liveBind, liveCIDR, ok := a.probeLiveLAN(cfg.Dataplane.BrIface)
+	if !ok {
+		return
+	}
+	curBind := cfg.Dataplane.EffectiveBindAddress()
+	curCIDR := strings.TrimSpace(cfg.Dataplane.LanCIDR)
+	if liveBind == curBind && liveCIDR == curCIDR {
+		return
+	}
+	a.log.Printf("lan sync: %s live=%s (%s) differs from config=%s (%s); following live LAN",
+		firstNonEmpty(strings.TrimSpace(cfg.Dataplane.BrIface), "br0"), liveBind, liveCIDR, curBind, curCIDR)
+	cfg.Dataplane.BindAddress = liveBind
+	cfg.Dataplane.LanCIDR = liveCIDR
+
+	floor := cfg.Plugins.FlashFloorBytes
+	if floor <= 0 {
+		floor = 2621440
+	}
+	if free, err := a.flashFree(filepath.Dir(a.store.Path())); err != nil {
+		a.log.Printf("lan sync: skipped saving config.json (stat flash free space: %v)", err)
+		return
+	} else if free < floor+(64<<10) {
+		a.log.Printf("lan sync: skipped saving config.json (flash headroom %d B below safety floor)", free)
+		return
+	}
+	if err := a.store.Update(func(c *config.Config) error {
+		c.Dataplane.BindAddress = liveBind
+		c.Dataplane.LanCIDR = liveCIDR
+		return nil
+	}); err != nil {
+		a.log.Printf("lan sync: failed to persist updated LAN subnet: %v", err)
+	}
+}
+
 // History implements server.Backend.
 func (a *App) History() []model.TrafficBucket { return a.mon.History() }
 
@@ -2551,10 +2959,11 @@ func (a *App) Devices() []model.Device {
 	}
 	devices := a.devs.List()
 	if a.mesh != nil {
-		stewards.ApplyDeviceLinkMeta(devices, a.mesh.ClientLinks())
+		a.devs.ApplyDeviceLinkMeta(devices, a.mesh.ClientLinks())
 	} else {
-		stewards.ApplyDeviceLinkMeta(devices, nil)
+		a.devs.ApplyDeviceLinkMeta(devices, nil)
 	}
+	applyMeshParentAliases(devices, a.store.Get())
 	v4, v6 := a.accessStatus()
 	a.pauseMu.RLock()
 	defer a.pauseMu.RUnlock()
@@ -2658,7 +3067,8 @@ func (a *App) syncAccess(ctx context.Context, startup bool) {
 func deviceOverride(cur model.Device) config.DeviceOverride {
 	return config.DeviceOverride{
 		Alias: cur.Alias, Icon: cur.Icon, Role: cur.Role, AdblockBypass: cur.AdblockBypass,
-		Known: cur.Known, UUCoexist: cur.UUCoexist,
+		IgnoreHighUpload: cur.IgnoreHighUpload,
+		Known:            cur.Known, UUCoexist: cur.UUCoexist,
 		SmartHome: cur.SmartHome, Paused: cur.Paused,
 	}
 }
@@ -2717,20 +3127,38 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 	}
 	devs := a.devs.Refresh()
 	var links map[string]stewards.DeviceLinkMeta
+	var topo *model.MeshTopology
 	if a.mesh != nil {
 		links = a.mesh.ForceClientLinks()
+		topo = a.mesh.Snapshot()
 	}
-	stewards.ApplyDeviceLinkMeta(devs, links)
+	a.devs.ApplyDeviceLinkMeta(devs, links)
 
 	a.modeMu.Lock()
 	changes := make(map[string]config.DeviceOverride)
+	topoAliases := make(map[string]string)
+	if topo != nil {
+		for _, node := range topo.Nodes {
+			if node.MAC == "" {
+				continue
+			}
+			if name := stewards.TruncateDeviceAlias(node.StockAlias); name != "" {
+				topoAliases[node.MAC] = name
+			}
+		}
+	}
+	seen := make(map[string]bool, len(devs))
 	var res server.StockAliasSyncResult
 	res.OK = true
 	for _, d := range devs {
 		if d.Internal || d.MAC == "" {
 			continue
 		}
+		seen[d.MAC] = true
 		stockName := stewards.TruncateDeviceAlias(d.StockAlias)
+		if stockName == "" {
+			stockName = topoAliases[d.MAC]
+		}
 		if stockName == "" {
 			res.Skipped++
 			continue
@@ -2751,6 +3179,35 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 		}
 		changes[d.MAC] = ov
 		res.Updated++
+	}
+	if topo != nil {
+		savedDevs := a.store.Get().Devices
+		for _, node := range topo.Nodes {
+			if node.MAC == "" || seen[node.MAC] {
+				continue
+			}
+			seen[node.MAC] = true
+			stockName := stewards.TruncateDeviceAlias(node.StockAlias)
+			if stockName == "" {
+				res.Skipped++
+				continue
+			}
+			ov := savedDevs[node.MAC]
+			if ov.Role == "" {
+				ov.Role = model.RoleSmart
+			}
+			if ov.Alias == stockName {
+				res.Unchanged++
+				continue
+			}
+			ov.Alias = stockName
+			if err := stewards.ValidateDevicePatch(ov); err != nil {
+				res.Skipped++
+				continue
+			}
+			changes[node.MAC] = ov
+			res.Updated++
+		}
 	}
 	if len(changes) > 0 {
 		if err := a.store.Update(func(c *config.Config) error {
@@ -2784,8 +3241,9 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 	}
 	// Best-effort push-back to stock :80 runs AFTER releasing a.modeMu so slow
 	// local HTTP I/O never stalls device/DNS locks and never rolls back the
-	// local alias save on failure.
-	if patch.SyncStock && patch.Alias != nil {
+	// local alias save on failure. Mesh sub-router names stay read-only against
+	// stock firmware (local override + read-only stock sync only).
+	if patch.SyncStock && patch.Alias != nil && !dev.IsMeshNode && !a.isMeshNodeMAC(norm) {
 		alias := strings.TrimSpace(*patch.Alias)
 		if alias != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -2806,6 +3264,97 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 	return dev, nil
 }
 
+func (a *App) meshTopology(cfg config.Config) *model.MeshTopology {
+	if a.mesh == nil {
+		return nil
+	}
+	topo := a.mesh.Snapshot()
+	if topo == nil || len(topo.Nodes) == 0 {
+		return topo
+	}
+	nodes := make([]model.MeshNode, len(topo.Nodes))
+	copy(nodes, topo.Nodes)
+	effName := make(map[string]string, len(nodes))
+	for i := range nodes {
+		n := &nodes[i]
+		if n.StockName == "" {
+			n.StockName = n.Name
+		}
+		if ov, ok := cfg.Devices[n.MAC]; ok && strings.TrimSpace(ov.Alias) != "" {
+			n.Alias = strings.TrimSpace(ov.Alias)
+			n.Name = n.Alias
+		} else {
+			n.Alias = ""
+			n.Name = n.StockName
+			if n.Name == "" {
+				n.Name = n.Model
+			}
+			if n.Name == "" {
+				n.Name = n.MAC
+			}
+		}
+		if n.MAC != "" {
+			effName[n.MAC] = n.Name
+		}
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.ParentMAC != "" {
+			if pname, ok := effName[n.ParentMAC]; ok && pname != "" {
+				n.ParentName = pname
+			}
+		}
+	}
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].Online != nodes[j].Online {
+			return nodes[i].Online
+		}
+		if nodes[i].ClientCount != nodes[j].ClientCount {
+			return nodes[i].ClientCount > nodes[j].ClientCount
+		}
+		if nodes[i].Name != nodes[j].Name {
+			return nodes[i].Name < nodes[j].Name
+		}
+		return nodes[i].MAC < nodes[j].MAC
+	})
+	cp := *topo
+	cp.Nodes = nodes
+	return &cp
+}
+
+func (a *App) isMeshNodeMAC(mac string) bool {
+	if a.mesh == nil || mac == "" {
+		return false
+	}
+	topo := a.mesh.Snapshot()
+	if topo == nil {
+		return false
+	}
+	for _, n := range topo.Nodes {
+		if n.MAC == mac {
+			return true
+		}
+	}
+	return false
+}
+
+func applyMeshParentAliases(devices []model.Device, cfg config.Config) {
+	if len(devices) == 0 || len(cfg.Devices) == 0 {
+		return
+	}
+	for i := range devices {
+		pmac := devices[i].MeshParentMAC
+		if pmac == "" {
+			continue
+		}
+		if ov, ok := cfg.Devices[pmac]; ok {
+			if alias := strings.TrimSpace(ov.Alias); alias != "" {
+				devices[i].MeshParent = alias
+			}
+		}
+	}
+}
+
 func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.Device, string, error) {
 	a.modeMu.Lock()
 	defer a.modeMu.Unlock()
@@ -2822,15 +3371,16 @@ func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.De
 					role = model.RoleSmart
 				}
 				cur = model.Device{
-					MAC:           norm,
-					Alias:         saved.Alias,
-					Icon:          saved.Icon,
-					Role:          role,
-					AdblockBypass: saved.AdblockBypass,
-					Known:         saved.Known,
-					UUCoexist:     saved.UUCoexist,
-					SmartHome:     saved.SmartHome,
-					Paused:        saved.Paused,
+					MAC:              norm,
+					Alias:            saved.Alias,
+					Icon:             saved.Icon,
+					Role:             role,
+					AdblockBypass:    saved.AdblockBypass,
+					IgnoreHighUpload: saved.IgnoreHighUpload,
+					Known:            saved.Known,
+					UUCoexist:        saved.UUCoexist,
+					SmartHome:        saved.SmartHome,
+					Paused:           saved.Paused,
 				}
 			}
 		}
@@ -2860,6 +3410,9 @@ func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.De
 	}
 	if patch.AdblockBypass != nil {
 		ov.AdblockBypass = *patch.AdblockBypass
+	}
+	if patch.IgnoreHighUpload != nil {
+		ov.IgnoreHighUpload = *patch.IgnoreHighUpload
 	}
 	if patch.Known != nil {
 		ov.Known = *patch.Known
@@ -3298,7 +3851,7 @@ func (a *App) HAState() stewards.HAState {
 		SafeMode:  a.safeMode.Load(),
 		Core:      model.CoreStatus{Running: false, State: "disabled"},
 		WAN:       a.mon.WAN(),
-		Mesh:      a.mesh.Snapshot(),
+		Mesh:      a.meshTopology(cfg),
 	}
 	for _, d := range devs {
 		if d.Online {

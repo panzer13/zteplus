@@ -33,10 +33,14 @@ const (
 
 // DeviceDayTraffic stores one calendar day's accumulated client bytes for one MAC.
 type DeviceDayTraffic struct {
-	RxBytes  uint64 `json:"rx_bytes"`
-	TxBytes  uint64 `json:"tx_bytes"`
-	Source   string `json:"source,omitempty"`
-	LastSeen int64  `json:"last_seen,omitempty"`
+	RxBytes uint64 `json:"rx_bytes"`
+	TxBytes uint64 `json:"tx_bytes"`
+	// WANRxBytes/WANTxBytes hold the subset measured as internet (WAN) traffic
+	// by the optional conntrack accountant. Zero when the split is off.
+	WANRxBytes uint64 `json:"wan_rx_bytes,omitempty"`
+	WANTxBytes uint64 `json:"wan_tx_bytes,omitempty"`
+	Source     string `json:"source,omitempty"`
+	LastSeen   int64  `json:"last_seen,omitempty"`
 }
 
 // DeviceTrafficItem is one client's aggregated traffic over a requested day window.
@@ -52,8 +56,11 @@ type DeviceTrafficItem struct {
 	UploadRatio           float64 `json:"upload_ratio"`
 	UploadRatioInf        bool    `json:"upload_ratio_inf,omitempty"`
 	PCDNSuspect           bool    `json:"pcdn_suspect,omitempty"`
+	IgnoreHighUpload      bool    `json:"ignore_high_upload,omitempty"`
 	PossibleLocalTransfer bool    `json:"possible_local_transfer,omitempty"`
 	TrafficScope          string  `json:"traffic_scope,omitempty"`
+	WANRxBytes            uint64  `json:"wan_rx_bytes,omitempty"`
+	WANTxBytes            uint64  `json:"wan_tx_bytes,omitempty"`
 	DaysActive            int     `json:"days_active"`
 	Source                string  `json:"source,omitempty"`
 }
@@ -66,6 +73,8 @@ type DeviceTrafficDailyRow struct {
 	RxBytes    uint64 `json:"rx_bytes"`
 	TxBytes    uint64 `json:"tx_bytes"`
 	TotalBytes uint64 `json:"total_bytes"`
+	WANRxBytes uint64 `json:"wan_rx_bytes,omitempty"`
+	WANTxBytes uint64 `json:"wan_tx_bytes,omitempty"`
 	Source     string `json:"source,omitempty"`
 }
 
@@ -80,11 +89,13 @@ type DeviceTrafficReport struct {
 	TotalTxBytes       uint64                  `json:"total_tx_bytes"`
 	WANTotalRxBytes    uint64                  `json:"wan_total_rx_bytes,omitempty"`
 	WANTotalTxBytes    uint64                  `json:"wan_total_tx_bytes,omitempty"`
+	WANTotalComplete   bool                    `json:"wan_total_complete,omitempty"`
 	PCDNRatioThreshold float64                 `json:"pcdn_ratio_threshold"`
 	PCDNMinUploadMiB   uint64                  `json:"pcdn_min_upload_mib"`
 	LastExportedAt     string                  `json:"last_exported_at,omitempty"`
 	ExportOverdue      bool                    `json:"export_overdue"`
 	DaysSinceExport    int                     `json:"days_since_export,omitempty"`
+	WANBreakdown       *WANBreakdownStatus     `json:"wan_breakdown,omitempty"`
 	Devices            []DeviceTrafficItem     `json:"devices"`
 	Daily              []DeviceTrafficDailyRow `json:"daily,omitempty"`
 }
@@ -114,6 +125,7 @@ type DeviceTrafficLedger struct {
 	days            map[string]map[string]*DeviceDayTraffic
 	lastDirect      map[string]time.Time
 	lastCounter     map[string]deviceCounterBaseline
+	pendingWAN      map[string]wanPendingDelta
 	lastExportedAt  time.Time
 	currentDay      string
 	lastObservedDay string
@@ -193,6 +205,241 @@ func (l *DeviceTrafficLedger) RecordDelta(mac string, rxDelta, txDelta uint64, s
 	return l.recordDeltaLocked(norm, rxDelta, txDelta, source, at)
 }
 
+// RecordWANDelta adds a per-MAC internet-only byte delta measured by the
+// conntrack accountant. It shares the same daily buckets as RecordDelta but
+// keeps the WAN subset in separate fields so the console can show both scopes.
+// Returns true if the calendar day rolled over.
+func (l *DeviceTrafficLedger) RecordWANDelta(mac string, rxDelta, txDelta uint64, at time.Time) bool {
+	if l == nil {
+		return false
+	}
+	norm, err := util.NormalizeMAC(mac)
+	if err != nil {
+		return false
+	}
+	if at.IsZero() {
+		at = l.now()
+	}
+	if rxDelta == 0 && txDelta == 0 {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.isClockSuspectLocked() {
+		return false
+	}
+	return l.recordWANDeltaLocked(norm, rxDelta, txDelta, at)
+}
+
+func (l *DeviceTrafficLedger) recordWANDeltaLocked(mac string, rxDelta, txDelta uint64, at time.Time) bool {
+	dayKey := at.Format("2006-01-02")
+	rolled := l.lastObservedDay != "" && dayKey != l.lastObservedDay
+	l.currentDay = dayKey
+	l.lastObservedDay = dayKey
+	if rolled {
+		l.pendingWAN = nil
+	}
+
+	bucket := l.days[dayKey]
+	if bucket == nil {
+		bucket = make(map[string]*DeviceDayTraffic)
+		l.days[dayKey] = bucket
+	}
+	entry := bucket[mac]
+	if entry == nil {
+		entry = &DeviceDayTraffic{}
+		bucket[mac] = entry
+	}
+	entry.WANRxBytes += rxDelta
+	entry.WANTxBytes += txDelta
+	entry.LastSeen = at.Unix()
+	l.dirty = true
+	l.gen++
+
+	l.pruneLocked(at)
+	if len(bucket) > l.maxMACsPerDay {
+		trimDayBucket(bucket, l.maxMACsPerDay)
+	}
+	return rolled
+}
+
+const (
+	// wanClampSlackBytes is the per-device in-flight allowance: cumulative
+	// per-day WAN credit may lead the device's cumulative total ledger by at
+	// most this many bytes, because the total ledger (laninfo/wifi/port
+	// counters) can lag WAN ticks by up to a few sampling intervals.
+	wanClampSlackBytes uint64 = 8 << 20 // 8 MiB
+	// wanPendingTTL drops parked WAN deltas older than this. A real backlog
+	// older than the TTL is indistinguishable from garbage (FFE teardown
+	// writeback amplification can credit hundreds of MiB per tick) and is
+	// discarded instead of being credited later.
+	wanPendingTTL = time.Hour
+	// wanPendingCapBytes bounds the parked backlog per MAC per direction.
+	// Holding this value costs only two uint64 fields (no buffer allocation),
+	// and when nobody is viewing the console deviceLoop polls total counters
+	// every 20 s (LaninfoDev up to 60 s), so a legitimate 1-2.5 Gbps download
+	// can legitimately accumulate several GiB before total counters catch up.
+	wanPendingCapBytes uint64 = 4 << 30 // 4 GiB
+)
+
+type wanPendingDelta struct {
+	rx uint64
+	tx uint64
+	at time.Time
+}
+
+// wanHeadroom returns the remaining bytes a device may be credited for one
+// direction before reaching total + wanClampSlackBytes. Saturates instead of
+// overflowing.
+func wanHeadroom(total, credited uint64) uint64 {
+	limit := total + wanClampSlackBytes
+	if limit < total {
+		limit = ^uint64(0)
+	}
+	if credited >= limit {
+		return 0
+	}
+	return limit - credited
+}
+
+func minUint64(a, b uint64) uint64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func addUint64Sat(a, b uint64) uint64 {
+	if b > ^uint64(0)-a {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
+// drainPendingWANLocked credits any non-expired parked WAN backlog for mac
+// once the device's total ledger has grown enough headroom. Expired entries
+// are discarded.
+func (l *DeviceTrafficLedger) drainPendingWANLocked(mac string, entry *DeviceDayTraffic, at time.Time) {
+	if len(l.pendingWAN) == 0 {
+		return
+	}
+	p, ok := l.pendingWAN[mac]
+	if !ok {
+		return
+	}
+	if at.Sub(p.at) > wanPendingTTL {
+		delete(l.pendingWAN, mac)
+		return
+	}
+	creditRx := minUint64(p.rx, wanHeadroom(entry.RxBytes, entry.WANRxBytes))
+	creditTx := minUint64(p.tx, wanHeadroom(entry.TxBytes, entry.WANTxBytes))
+	if creditRx == 0 && creditTx == 0 {
+		return
+	}
+	entry.WANRxBytes += creditRx
+	entry.WANTxBytes += creditTx
+	entry.LastSeen = at.Unix()
+	l.dirty = true
+	l.gen++
+	p.rx -= creditRx
+	p.tx -= creditTx
+	if p.rx == 0 && p.tx == 0 {
+		delete(l.pendingWAN, mac)
+	} else {
+		l.pendingWAN[mac] = p
+	}
+}
+
+// ClampWANDelta credits a conntrack-derived WAN delta while enforcing the
+// physical invariant that a device's cumulative WAN bytes can never exceed its
+// cumulative total bytes (LAN + WAN) for the same day plus the in-flight
+// slack. On platforms where FFE teardown writeback amplifies conntrack
+// counters, raw deltas can exceed everything that actually crossed the WAN
+// port; clamping at ingestion bounds the error to the device's own total
+// instead of inventing traffic. Excess is parked per MAC and credited once the
+// total ledger catches up; parked deltas expire after wanPendingTTL. Returns
+// the credited bytes and whether the calendar day rolled over.
+func (l *DeviceTrafficLedger) ClampWANDelta(mac string, rxDelta, txDelta uint64, at time.Time) (uint64, uint64, bool) {
+	if l == nil || (rxDelta == 0 && txDelta == 0) {
+		return 0, 0, false
+	}
+	norm, err := util.NormalizeMAC(mac)
+	if err != nil || norm == "" {
+		return 0, 0, false
+	}
+	if at.IsZero() {
+		at = l.now()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.isClockSuspectLocked() {
+		return 0, 0, false
+	}
+	dayKey := at.Format("2006-01-02")
+	rolled := l.lastObservedDay != "" && dayKey != l.lastObservedDay
+	l.currentDay = dayKey
+	l.lastObservedDay = dayKey
+	if rolled {
+		// Day buckets reset, so parked deltas belong to the old day.
+		l.pendingWAN = nil
+	}
+	for k, p := range l.pendingWAN {
+		if at.Sub(p.at) > wanPendingTTL {
+			delete(l.pendingWAN, k)
+		}
+	}
+	bucket := l.days[dayKey]
+	if bucket == nil {
+		bucket = make(map[string]*DeviceDayTraffic)
+		l.days[dayKey] = bucket
+	}
+	entry := bucket[norm]
+	if entry == nil {
+		entry = &DeviceDayTraffic{}
+		bucket[norm] = entry
+	}
+	p := l.pendingWAN[norm]
+	availRx := addUint64Sat(p.rx, rxDelta)
+	availTx := addUint64Sat(p.tx, txDelta)
+	// Credit against available headroom BEFORE capping leftover parked backlog,
+	// so legitimate multi-gigabit bursts (>64 MiB per 5s tick) are never truncated
+	// when the total ledger already covers them.
+	creditRx := minUint64(availRx, wanHeadroom(entry.RxBytes, entry.WANRxBytes))
+	creditTx := minUint64(availTx, wanHeadroom(entry.TxBytes, entry.WANTxBytes))
+	if creditRx > 0 || creditTx > 0 {
+		entry.WANRxBytes += creditRx
+		entry.WANTxBytes += creditTx
+		entry.LastSeen = at.Unix()
+		l.dirty = true
+		l.gen++
+	}
+	remRx := availRx - creditRx
+	remTx := availTx - creditTx
+	if remRx > wanPendingCapBytes {
+		remRx = wanPendingCapBytes
+	}
+	if remTx > wanPendingCapBytes {
+		remTx = wanPendingCapBytes
+	}
+	if remRx == 0 && remTx == 0 {
+		delete(l.pendingWAN, norm)
+	} else {
+		if l.pendingWAN == nil {
+			l.pendingWAN = make(map[string]wanPendingDelta, 8)
+		}
+		if p.at.IsZero() {
+			p.at = at
+		}
+		p.rx, p.tx = remRx, remTx
+		l.pendingWAN[norm] = p
+	}
+	l.pruneLocked(at)
+	if len(bucket) > l.maxMACsPerDay {
+		trimDayBucket(bucket, l.maxMACsPerDay)
+	}
+	return creditRx, creditTx, rolled
+}
+
 // RecordCounter tracks an absolute per-MAC byte counter (such as stock ZTE
 // LaninfoDev BytesReceived/BytesSend) and accumulates positive deltas only when
 // no direct LinkMeter reading has covered this MAC recently.
@@ -258,6 +505,9 @@ func (l *DeviceTrafficLedger) recordDeltaLocked(mac string, rxDelta, txDelta uin
 	rolled := l.lastObservedDay != "" && dayKey != l.lastObservedDay
 	l.currentDay = dayKey
 	l.lastObservedDay = dayKey
+	if rolled {
+		l.pendingWAN = nil
+	}
 
 	bucket := l.days[dayKey]
 	if bucket == nil {
@@ -275,6 +525,7 @@ func (l *DeviceTrafficLedger) recordDeltaLocked(mac string, rxDelta, txDelta uin
 	entry.LastSeen = at.Unix()
 	l.dirty = true
 	l.gen++
+	l.drainPendingWANLocked(mac, entry, at)
 
 	l.pruneLocked(at)
 	if len(bucket) > l.maxMACsPerDay {
@@ -293,7 +544,7 @@ func trimDayBucket(bucket map[string]*DeviceDayTraffic, maxEntries int) {
 	}
 	items := make([]pair, 0, len(bucket))
 	for mac, d := range bucket {
-		items = append(items, pair{mac: mac, total: d.RxBytes + d.TxBytes})
+		items = append(items, pair{mac: mac, total: max(d.RxBytes+d.TxBytes, d.WANRxBytes+d.WANTxBytes)})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].total != items[j].total {
@@ -342,6 +593,51 @@ func (l *DeviceTrafficLedger) MarkExported(at time.Time) {
 	l.dirty = true
 	l.gen++
 	l.mu.Unlock()
+}
+
+// ClearTraffic manually clears accumulated ledger data on user request, for
+// example after counter anomalies poisoned the ledger (hardware-acceleration
+// writeback amplification) or after a benchmark the numbers should not keep
+// showing for the whole retention window. scope "wan" zeroes only the
+// WANRxBytes/WANTxBytes split on matching day entries and keeps the totals;
+// scope "all" removes the matching day entries entirely. days 0 clears the
+// whole rolling window; days n>0 restricts clearing to the last n calendar
+// days including today. Parked WAN deltas are dropped either way. Returns the
+// number of per-MAC entries cleared (or zeroed).
+func (l *DeviceTrafficLedger) ClearTraffic(scope string, days int) int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := ""
+	if days > 0 {
+		cutoff = util.DayFloor(l.now()).AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	}
+	cleared := 0
+	for dayKey, bucket := range l.days {
+		if cutoff != "" && dayKey < cutoff {
+			continue
+		}
+		if scope == "wan" {
+			for _, e := range bucket {
+				if e == nil || (e.WANRxBytes == 0 && e.WANTxBytes == 0) {
+					continue
+				}
+				e.WANRxBytes, e.WANTxBytes = 0, 0
+				cleared++
+			}
+			continue
+		}
+		cleared += len(bucket)
+		delete(l.days, dayKey)
+	}
+	l.pendingWAN = nil
+	if cleared > 0 {
+		l.dirty = true
+		l.gen++
+	}
+	return cleared
 }
 
 // Dirty reports whether the ledger has unsaved updates.
@@ -396,7 +692,7 @@ func (l *DeviceTrafficLedger) Load(path string) error {
 		}
 		bucket := make(map[string]*DeviceDayTraffic, len(macs))
 		for mac, entry := range macs {
-			if entry == nil || (entry.RxBytes == 0 && entry.TxBytes == 0) {
+			if entry == nil || (entry.RxBytes == 0 && entry.TxBytes == 0 && entry.WANRxBytes == 0 && entry.WANTxBytes == 0) {
 				continue
 			}
 			norm, err := util.NormalizeMAC(mac)
@@ -601,6 +897,7 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 		RetentionDays:      maxDays,
 		WANTotalRxBytes:    wanRx,
 		WANTotalTxBytes:    wanTx,
+		WANTotalComplete:   wanComplete,
 		PCDNRatioThreshold: ratioThreshold,
 		PCDNMinUploadMiB:   minUploadMiB,
 		Devices:            []DeviceTrafficItem{},
@@ -611,6 +908,8 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 
 	type agg struct {
 		rx, tx     uint64
+		wanRx      uint64
+		wanTx      uint64
 		daysActive int
 		source     string
 	}
@@ -634,7 +933,7 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 			windowKeys = append(windowKeys, dayKey)
 		}
 		for mac, entry := range bucket {
-			totalStoredBytes += entry.RxBytes + entry.TxBytes
+			totalStoredBytes += max(entry.RxBytes+entry.TxBytes, entry.WANRxBytes+entry.WANTxBytes)
 			if !inWindow {
 				continue
 			}
@@ -645,6 +944,8 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 			}
 			a.rx += entry.RxBytes
 			a.tx += entry.TxBytes
+			a.wanRx += entry.WANRxBytes
+			a.wanTx += entry.WANTxBytes
 			a.daysActive++
 			a.source = mergeTrafficSource(a.source, entry.Source)
 		}
@@ -661,7 +962,7 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 			sort.Strings(macs)
 			for _, mac := range macs {
 				e := bucket[mac]
-				if e == nil || (e.RxBytes == 0 && e.TxBytes == 0) {
+				if e == nil || (e.RxBytes == 0 && e.TxBytes == 0 && e.WANRxBytes == 0 && e.WANTxBytes == 0) {
 					continue
 				}
 				d := devByMAC[mac]
@@ -672,6 +973,8 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 					RxBytes:    e.RxBytes,
 					TxBytes:    e.TxBytes,
 					TotalBytes: e.RxBytes + e.TxBytes,
+					WANRxBytes: e.WANRxBytes,
+					WANTxBytes: e.WANTxBytes,
 					Source:     e.Source,
 				})
 			}
@@ -713,6 +1016,9 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 		if wanComplete && possibleLocal && wanTx < minUpBytes {
 			suspect = false
 		}
+		if d.IgnoreHighUpload {
+			suspect = false
+		}
 		items = append(items, DeviceTrafficItem{
 			MAC:                   mac,
 			Name:                  resolveDeviceDisplayName(d, mac),
@@ -725,8 +1031,11 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 			UploadRatio:           ratio,
 			UploadRatioInf:        ratioInf,
 			PCDNSuspect:           suspect,
+			IgnoreHighUpload:      d.IgnoreHighUpload,
 			PossibleLocalTransfer: possibleLocal,
 			TrafficScope:          trafficScope,
+			WANRxBytes:            a.wanRx,
+			WANTxBytes:            a.wanTx,
 			DaysActive:            a.daysActive,
 			Source:                a.source,
 		})
@@ -787,6 +1096,7 @@ func FormatDeviceTrafficCSV(rep DeviceTrafficReport) []byte {
 		"统计范围", "MAC", "设备名称", "IP", "厂商", "当前在线",
 		"下载(字节)", "下载(MiB)", "上传(字节)", "上传(MiB)", "总流量(MiB)",
 		"上下行比", "疑似PCDN", "活跃天数", "统计来源",
+		"外网下载(字节)", "外网上传(字节)",
 	})
 	scope := fmt.Sprintf("%s ~ %s (%d天)", rep.SinceDate, rep.UntilDate, rep.Days)
 	for _, item := range rep.Devices {
@@ -820,6 +1130,8 @@ func FormatDeviceTrafficCSV(rep DeviceTrafficReport) []byte {
 			suspect,
 			strconv.Itoa(item.DaysActive),
 			item.Source,
+			strconv.FormatUint(item.WANRxBytes, 10),
+			strconv.FormatUint(item.WANTxBytes, 10),
 		})
 	}
 	w.Flush()

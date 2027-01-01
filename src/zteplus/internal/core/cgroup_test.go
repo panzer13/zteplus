@@ -121,3 +121,21 @@ func TestCgroupCreateInheritsEmptyCpuset(t *testing.T) {
 		}
 	}
 }
+
+func TestCgroupEnableHierarchyAndRemove(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "zteplus-plugins")
+	cg := NewTestCgroup(dir)
+	if err := cg.Create(160); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := cg.EnableHierarchy(); err != nil {
+		t.Fatalf("EnableHierarchy: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "memory.use_hierarchy"))
+	if err != nil || string(got) != "1\n" {
+		t.Fatalf("memory.use_hierarchy = (%q, %v), want 1", string(got), err)
+	}
+	if err := cg.Remove(); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+}

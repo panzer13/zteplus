@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -49,6 +50,8 @@ var errRefreshInProgress = errors.New("adblock refresh already in progress")
 type Adblock struct {
 	mu           sync.RWMutex
 	refreshMu    sync.Mutex
+	publishMu    sync.Mutex
+	epoch        atomic.Uint64
 	state        adblockState
 	localDNSAddr string
 	resolveReal  func(context.Context, string) (netip.Addr, error)
@@ -56,6 +59,21 @@ type Adblock struct {
 	ring         [maxBlockedLogSize]BlockedEntry
 	ringIdx      int
 	ringLen      int
+}
+
+// BumpEpoch invalidates any in-flight feed download started before a config change.
+func (a *Adblock) BumpEpoch() {
+	a.epoch.Add(1)
+}
+
+// ClearLiveFeed atomically invalidates in-flight feed downloads, removes the
+// RAM-cached live feed, and reloads adblock state.
+func (a *Adblock) ClearLiveFeed(cfg Config, dataDir, runDir string) (int, string, error) {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
+	a.epoch.Add(1)
+	_ = os.Remove(filepath.Join(runDir, "ads-live.txt"))
+	return a.Reload(cfg, dataDir, runDir)
 }
 
 func NewAdblock() *Adblock {
@@ -474,6 +492,7 @@ func (a *Adblock) refreshFromURLWith(
 		return 0, 0, errRefreshInProgress
 	}
 	defer a.refreshMu.Unlock()
+	startEpoch := a.epoch.Load()
 
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -538,7 +557,13 @@ func (a *Adblock) refreshFromURLWith(
 		return 0, feedBytes, errors.New("feed contained zero valid domain rules")
 	}
 
-	// Store normalized domain list in tmpfs only (NEVER flash).
+	// Store normalized domain list in tmpfs only (NEVER flash), unless the
+	// subscription URL was cleared or changed while this download was in flight.
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
+	if a.epoch.Load() != startEpoch {
+		return 0, feedBytes, nil
+	}
 	if err := writeDomainListFile(filepath.Join(runDir, "ads-live.txt"), ".ads-live.tmp.", rules); err != nil {
 		return 0, feedBytes, err
 	}

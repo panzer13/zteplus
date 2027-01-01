@@ -24,6 +24,7 @@ import {
 import { t } from './i18n'
 import type { Rate, Sample, Status } from './model'
 import { formatApiError, getRecentApiFailures, type Remote } from './api'
+import { formatSpeed, getSpeedUnit, setSpeedUnit, subscribeSpeedUnit, type SpeedUnit } from './speed-unit'
 import { cycleTheme, useTheme } from './theme'
 import mark from './mark.svg'
 
@@ -61,9 +62,13 @@ export function bytes(value?: number) {
   const power = value ? Math.min(4, Math.floor(Math.log(value) / Math.log(1024))) : 0
   return `${Number((value / 1024 ** power).toFixed(2))} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][power]}`
 }
-export function speed(bps: number) {
-  const power = bps >= 1 ? Math.min(3, Math.floor(Math.log10(bps) / 3)) : 0
-  return `${(bps / 1000 ** power).toFixed(power ? 2 : 0)} ${['bps', 'Kbps', 'Mbps', 'Gbps'][power]}`
+export function speed(bps: number, unit?: SpeedUnit) {
+  return formatSpeed(bps, unit ?? getSpeedUnit())
+}
+export function useSpeedUnit(): [SpeedUnit, (next: SpeedUnit) => void] {
+  const [unit, setUnit] = useState<SpeedUnit>(getSpeedUnit)
+  useEffect(() => subscribeSpeedUnit(() => setUnit(getSpeedUnit())), [])
+  return [unit, setSpeedUnit]
 }
 export function time(value?: string, date = true) {
   if (!value || value.startsWith('0001-') || Number.isNaN(Date.parse(value))) return '—'
@@ -453,6 +458,7 @@ export function Select({
   name,
   placeholder,
   required,
+  menuMinWidth = 160,
   'aria-label': ariaLabel,
   class: cls,
 }: {
@@ -465,6 +471,7 @@ export function Select({
   name?: string
   placeholder?: string
   required?: boolean
+  menuMinWidth?: number
   'aria-label'?: string
   class?: string
 }) {
@@ -500,7 +507,7 @@ export function Select({
       const vw = window.innerWidth
       const vh = window.innerHeight
       const pad = 8
-      const width = Math.min(Math.max(r.width, 160), vw - pad * 2)
+      const width = Math.min(Math.max(r.width, menuMinWidth), vw - pad * 2)
       let left = r.left
       if (left + width > vw - pad) left = Math.max(pad, vw - pad - width)
       const below = vh - r.bottom - pad

@@ -179,7 +179,7 @@ func RescueSelection(ctx context.Context, req Request, deps Deps, action PluginA
 		profile = detected
 	} else if !profile.AcceptsBoardType(bt) {
 		return nil, fmt.Errorf("主板档案 %s 与指定档案 %s 不一致，已中止插件救援", detected.ID, profile.ID)
-	} else if profile.AcceptsSharedBoardType(bt) {
+	} else if isSharedBoardType(bt) {
 		probed, ok := probeTransportProfile(ctx, tr, bt)
 		if !ok || !strings.EqualFold(probed.ID, profile.ID) {
 			return nil, fmt.Errorf("路由器实测型号 %s 与指定档案 %s 不一致，已中止插件救援", probed.ID, profile.ID)
@@ -193,7 +193,7 @@ func RescueSelection(ctx context.Context, req Request, deps Deps, action PluginA
 		return nil, errCtlRejected
 	}
 	if action != PluginStatus {
-		release, lockErr := acquireMaintenance(ctx, tr)
+		release, lockErr := acquireMaintenanceWithReconnect(ctx, tr, sshMaintenanceReconnect(req, tr, deps))
 		if lockErr != nil {
 			return nil, lockErr
 		}

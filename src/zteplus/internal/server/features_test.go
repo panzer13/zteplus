@@ -296,3 +296,56 @@ func TestAdblockPauseDurationsAndEnableToggleAPI(t *testing.T) {
 		t.Fatalf("empty patch=%d want 400", resp.StatusCode)
 	}
 }
+
+func TestWANBreakdownAPI(t *testing.T) {
+	_, _, ts := testServer(t, false)
+	c := newClient(t, ts)
+	c.login()
+
+	resp, out, raw := c.do(http.MethodGet, "/api/v1/traffic/devices?days=7", nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("devices status=%d %s", resp.StatusCode, raw)
+	}
+	wb, ok := out["wan_breakdown"].(map[string]any)
+	if !ok || wb["enabled"] != false || wb["supported"] != true {
+		t.Fatalf("initial wan_breakdown unexpected: %s", raw)
+	}
+
+	resp, out, raw = c.do(http.MethodPost, "/api/v1/traffic/wan-breakdown", map[string]any{"enabled": true}, true)
+	if resp.StatusCode != 200 || out["enabled"] != true || out["source"] != "conntrack-acct" {
+		t.Fatalf("enable wan breakdown=%d %s", resp.StatusCode, raw)
+	}
+
+	resp, out, raw = c.do(http.MethodGet, "/api/v1/traffic/devices?days=1", nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("devices after enable=%d %s", resp.StatusCode, raw)
+	}
+	if wb, _ := out["wan_breakdown"].(map[string]any); wb == nil || wb["enabled"] != true {
+		t.Fatalf("wan_breakdown not enabled after toggle: %s", raw)
+	}
+	devs, _ := out["devices"].([]any)
+	if len(devs) == 0 {
+		t.Fatalf("expected mock devices in report: %s", raw)
+	}
+	foundWAN := false
+	for _, item := range devs {
+		m, _ := item.(map[string]any)
+		if _, ok := m["wan_rx_bytes"]; ok {
+			foundWAN = true
+			break
+		}
+	}
+	if !foundWAN {
+		t.Fatalf("expected wan_rx_bytes on mock devices: %s", raw)
+	}
+
+	resp, out, raw = c.do(http.MethodPost, "/api/v1/traffic/wan-breakdown", map[string]any{"enabled": false}, true)
+	if resp.StatusCode != 200 || out["enabled"] != false {
+		t.Fatalf("disable wan breakdown=%d %s", resp.StatusCode, raw)
+	}
+
+	resp, _, raw = c.do(http.MethodPost, "/api/v1/traffic/wan-breakdown", map[string]any{}, true)
+	if resp.StatusCode != 400 {
+		t.Fatalf("missing enabled status=%d %s", resp.StatusCode, raw)
+	}
+}

@@ -147,6 +147,8 @@ func TestUSBInstallGateFloorNonExecCacheAndEnv(t *testing.T) {
 	usb.set(usbMount, volID, false, 63<<20)
 	if _, err := m.InstallWithOptions(context.Background(), bytes.NewReader(usbReqPkg), int64(len(usbReqPkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); !errors.Is(err, ErrSpace) {
 		t.Fatalf("low USB space got %v, want ErrSpace", err)
+	} else if strings.Contains(err.Error(), "可用闪存空间不足") || !strings.Contains(err.Error(), "USB 可用空间不足") {
+		t.Fatalf("low USB space error should mention USB instead of flash, got: %v", err)
 	}
 	usb.set(usbMount, volID, false, 256<<20)
 

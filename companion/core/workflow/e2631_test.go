@@ -315,6 +315,89 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 			return "", "no such file", 1, nil
 		}
 		return liteMD5Hex(data) + "  " + p + "\n", "", 0, nil
+	case cmd == backupLiteHookDirCmd():
+		hasPrev := false
+		for k := range s.files {
+			if strings.HasPrefix(k, liteHookPrevBackupDir+"/") {
+				hasPrev = true
+				break
+			}
+		}
+		if !hasPrev {
+			prefix := LiteHookDir + "/"
+			for k, v := range s.files {
+				if strings.HasPrefix(k, prefix) {
+					s.files[liteHookPrevBackupDir+"/"+strings.TrimPrefix(k, prefix)] = append([]byte(nil), v...)
+				}
+			}
+		}
+		return "", "", 0, nil
+	case cmd == restoreLiteHookDirCmd():
+		prevPrefix := liteHookPrevBackupDir + "/"
+		restored := map[string][]byte{}
+		for k, v := range s.files {
+			if strings.HasPrefix(k, prevPrefix) {
+				restored[LiteHookDir+"/"+strings.TrimPrefix(k, prevPrefix)] = append([]byte(nil), v...)
+			}
+		}
+		if len(restored) > 0 {
+			hookPrefix := LiteHookDir + "/"
+			for k := range s.files {
+				if strings.HasPrefix(k, hookPrefix) || strings.HasPrefix(k, prevPrefix) {
+					delete(s.files, k)
+				}
+			}
+			for k, v := range restored {
+				s.files[k] = v
+			}
+		}
+		return "", "", 0, nil
+	case cmd == backupLiteMasterScriptsCmd():
+		for k := range s.files {
+			if strings.HasPrefix(k, liteMasterPrevBackupDir+"/") {
+				delete(s.files, k)
+			}
+		}
+		for _, pair := range [][2]string{
+			{liteMasterStartPath, "start.sh"},
+			{liteMasterStopPath, "stop.sh"},
+		} {
+			if data, ok := s.files[pair[0]]; ok {
+				s.files[liteMasterPrevBackupDir+"/"+pair[1]] = append([]byte(nil), data...)
+			} else {
+				s.files[liteMasterPrevBackupDir+"/"+pair[1]+".absent"] = nil
+			}
+		}
+		return "", "", 0, nil
+	case cmd == restoreLiteMasterScriptsCmd():
+		hasSnap := false
+		for k := range s.files {
+			if strings.HasPrefix(k, liteMasterPrevBackupDir+"/") {
+				hasSnap = true
+				break
+			}
+		}
+		if !hasSnap {
+			return "", "missing master backup", 2, nil
+		}
+		for _, pair := range [][2]string{
+			{liteMasterStartPath, "start.sh"},
+			{liteMasterStopPath, "stop.sh"},
+		} {
+			if data, ok := s.files[liteMasterPrevBackupDir+"/"+pair[1]]; ok {
+				s.files[pair[0]] = append([]byte(nil), data...)
+			} else if _, ok := s.files[liteMasterPrevBackupDir+"/"+pair[1]+".absent"]; ok {
+				delete(s.files, pair[0])
+			} else {
+				return "", "incomplete master backup", 2, nil
+			}
+		}
+		for k := range s.files {
+			if strings.HasPrefix(k, liteMasterPrevBackupDir+"/") {
+				delete(s.files, k)
+			}
+		}
+		return "", "", 0, nil
 	case strings.HasPrefix(cmd, "mv -f '"):
 		rest := strings.TrimPrefix(cmd, "mv -f '")
 		idx := strings.Index(rest, "' '")
@@ -332,15 +415,34 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 		return "", "", 0, nil
 	case strings.HasPrefix(cmd, "rm -rf "):
 		for _, tok := range strings.Fields(strings.TrimPrefix(cmd, "rm -rf ")) {
-			if tok == "&&" || tok == "sync" {
+			if tok == "&&" || tok == "sync" || strings.HasPrefix(tok, ";") {
 				break
 			}
-			prefix := strings.Trim(tok, "'")
+			prefix := strings.Trim(strings.TrimSuffix(tok, ";"), "'")
 			delete(s.files, prefix)
 			for k := range s.files {
 				if strings.HasPrefix(k, prefix+"/") {
 					delete(s.files, k)
 				}
+			}
+		}
+		return "", "", 0, nil
+	case strings.Contains(cmd, "; rm -rf "+LiteSSHDir):
+		idx := strings.Index(cmd, "; rm -rf "+LiteSSHDir) + len("; rm -rf ")
+		for _, tok := range strings.Fields(cmd[idx:]) {
+			if tok == "&&" || tok == "sync" || strings.HasPrefix(tok, ";") || tok == "if" {
+				break
+			}
+			stopAfter := strings.HasSuffix(tok, ";")
+			prefix := strings.Trim(strings.TrimSuffix(tok, ";"), "'")
+			delete(s.files, prefix)
+			for k := range s.files {
+				if strings.HasPrefix(k, prefix+"/") {
+					delete(s.files, k)
+				}
+			}
+			if stopAfter {
+				break
 			}
 		}
 		return "", "", 0, nil
@@ -2431,6 +2533,8 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 		"stopLiteDaemonBody":      stopLiteDaemonBody(),
 		"stopLiteDaemonCmd":       stopLiteDaemonCmd(),
 		"liteStopRunCmd":          liteStopRunCmd(),
+		"liteStopCheckRunCmd":     liteStopCheckRunCmd(),
+		"liteResidueRunCmd":       liteResidueRunCmd(),
 		"liteResidueCheckCommand": liteResidueCheckCommand(),
 	}
 	for name, body := range scripts {
@@ -2447,6 +2551,8 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 		"stopLiteDaemonBody":      stopLiteDaemonBody(),
 		"stopLiteDaemonCmd":       stopLiteDaemonCmd(),
 		"liteStopRunCmd":          liteStopRunCmd(),
+		"liteStopCheckRunCmd":     liteStopCheckRunCmd(),
+		"liteResidueRunCmd":       liteResidueRunCmd(),
 		"liteResidueCheckCommand": liteResidueCheckCommand(),
 	} {
 		if strings.Contains(body, "\n") {
@@ -2459,8 +2565,14 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 	if n := len(stopLiteDaemonCmd()); n >= 2200 {
 		t.Fatalf("stopLiteDaemonCmd length = %d, want < 2200", n)
 	}
-	if n := len(liteStopRunCmd()); n >= 900 {
-		t.Fatalf("liteStopRunCmd length = %d, want < 900", n)
+	if n := len(liteStopRunCmd()); n >= 256 {
+		t.Fatalf("liteStopRunCmd length = %d, want < 256", n)
+	}
+	if n := len(liteStopCheckRunCmd()); n >= 256 {
+		t.Fatalf("liteStopCheckRunCmd length = %d, want < 256", n)
+	}
+	if n := len(liteResidueRunCmd()); n >= 256 {
+		t.Fatalf("liteResidueRunCmd length = %d, want < 256", n)
 	}
 	if n := len(liteResidueCheckCommand()); n >= 900 {
 		t.Fatalf("liteResidueCheckCommand length = %d, want < 900", n)
@@ -2486,35 +2598,88 @@ func TestLiteRunStopDaemonStagingAndFallback(t *testing.T) {
 	if got := string(sh.files[liteStopScriptPath]); !strings.HasPrefix(got, "#!/bin/sh\n") || !strings.Contains(got, "killall -TERM zteplus-lite") {
 		t.Fatalf("staged stop script unexpected: %q", got)
 	}
+	if got := string(sh.files[liteStopCheckScriptPath]); !strings.HasPrefix(got, "#!/bin/sh\n") || !strings.Contains(got, "rpkg-v1") {
+		t.Fatalf("staged stop-check script unexpected: %q", got)
+	}
 	var sawRun, sawCheck bool
 	for _, cmd := range sh.seen {
 		if cmd == liteStopRunCmd() {
 			sawRun = true
 		}
-		if cmd == liteStoppedCheck {
+		if cmd == liteStopCheckRunCmd() {
 			sawCheck = true
+		}
+		if cmd == liteStoppedCheck {
+			t.Fatalf("staged runLiteStopDaemon must not send raw liteStoppedCheck inline: %q", cmd)
 		}
 	}
 	if !sawRun || !sawCheck {
-		t.Fatalf("expected staged exec %q followed by liteStoppedCheck, seen=%v", liteStopRunCmd(), sh.seen)
+		t.Fatalf("expected staged exec %q followed by %q, seen=%v", liteStopRunCmd(), liteStopCheckRunCmd(), sh.seen)
 	}
-	// Regression: outer staged command must never embed supervise.sh in sh -c
+	// Regression: outer staged commands must never embed supervise.sh in sh -c
 	// cmdline (otherwise legacy /status/zteplus-lite/bin/stop.sh pgrep -f kills
 	// its own grandparent SSH shell with SIGTERM / rc=143).
-	if strings.Contains(liteStopRunCmd(), "supervise.sh") {
-		t.Fatalf("liteStopRunCmd must not mention supervise.sh in outer sh -c cmdline: %q", liteStopRunCmd())
+	if strings.Contains(liteStopRunCmd(), "supervise.sh") || strings.Contains(liteStopCheckRunCmd(), "supervise.sh") {
+		t.Fatalf("staged run cmds must not mention supervise.sh in outer sh -c cmdline: %q / %q", liteStopRunCmd(), liteStopCheckRunCmd())
 	}
 	if strings.Contains(liteBinStopScript, `*"/tmp/zteplus-lite/supervise.sh"*`) || strings.Contains(stopLiteDaemonBody(), `*"$B/supervise.sh"*`) {
 		t.Fatal("is_lite_sup_pid must match arg0/arg1 strictly rather than substring-matching sh -c cmdline")
 	}
 
-	// Fallback to stopLiteDaemonCmd() when tmpfs upload fails.
+	// Fallback to stopLiteDaemonCmd() when tmpfs upload fails on non-Telnet transport.
 	failUpload := &rollbackSimShell{liteFakeShell: newLiteFakeShell(6 * 1024), failCmdSub: "mkdir -p '/tmp'"}
 	if _, _, code, err := runLiteStopDaemon(context.Background(), failUpload); err != nil || code != 0 {
 		t.Fatalf("runLiteStopDaemon fallback = (code=%d, err=%v)", code, err)
 	}
 	if !containsSubstring(failUpload.seen, stopLiteDaemonCmd()) {
 		t.Fatalf("expected fallback to stopLiteDaemonCmd(), seen=%v", failUpload.seen)
+	}
+
+	// Fallback to raw liteStoppedCheck on non-Telnet transport if only check script staging fails.
+	failCheckUpload := &rollbackSimShell{liteFakeShell: newLiteFakeShell(6 * 1024), failCmdSub: liteStopCheckScriptPath + ".tmp"}
+	if _, _, code, err := runLiteStopDaemon(context.Background(), failCheckUpload); err != nil || code != 0 {
+		t.Fatalf("runLiteStopDaemon check fallback = (code=%d, err=%v)", code, err)
+	}
+	if !containsSubstring(failCheckUpload.seen, liteStopRunCmd()) || !containsSubstring(failCheckUpload.seen, liteStoppedCheck) {
+		t.Fatalf("expected staged stop + fallback liteStoppedCheck, seen=%v", failCheckUpload.seen)
+	}
+}
+
+type timeoutRecordingShell struct {
+	*liteFakeShell
+	minTimeouts map[string]time.Duration
+}
+
+func (s *timeoutRecordingShell) RunWithTimeout(ctx context.Context, cmd string, timeout time.Duration) (string, string, int, error) {
+	if s.minTimeouts == nil {
+		s.minTimeouts = map[string]time.Duration{}
+	}
+	s.minTimeouts[cmd] = timeout
+	return s.liteFakeShell.Run(ctx, cmd)
+}
+
+func TestLiteStopAndFlushUseMinTimeout(t *testing.T) {
+	sh := &timeoutRecordingShell{liteFakeShell: newLiteFakeShell(6 * 1024)}
+	if _, _, code, err := runLiteStopDaemon(context.Background(), sh); err != nil || code != 0 {
+		t.Fatalf("runLiteStopDaemon = (code=%d, err=%v)", code, err)
+	}
+	if _, _, code, err := runLiteFlushFirewall(context.Background(), sh); err != nil || code != 0 {
+		t.Fatalf("runLiteFlushFirewall = (code=%d, err=%v)", code, err)
+	}
+	for _, want := range []string{liteStopRunCmd(), liteStopCheckRunCmd(), liteFlushRunCmd()} {
+		got, ok := sh.minTimeouts[want]
+		if !ok {
+			t.Fatalf("command %q did not invoke RunWithTimeout (seen=%v)", want, sh.minTimeouts)
+		}
+		if got < liteTelnetWriteTimeout {
+			t.Fatalf("command %q timeout = %s, want >= %s", want, got, liteTelnetWriteTimeout)
+		}
+	}
+	if _, err := checkLiteResidue(context.Background(), sh); err != nil {
+		t.Fatalf("checkLiteResidue = %v", err)
+	}
+	if got := sh.minTimeouts[liteResidueCheckCommand()]; got < liteTelnetWriteTimeout {
+		t.Fatalf("checkLiteResidue timeout = %s, want >= %s", got, liteTelnetWriteTimeout)
 	}
 }
 

@@ -472,9 +472,104 @@ func ProfileByID(id string) (DeviceProfile, bool) {
 
 var explicitBoardCodeRE = regexp.MustCompile(`\b(?:SR|E)\d{4}(?:[A-Z0-9]|_[A-Z0-9])*\b`)
 var marketingModelCodeRE = regexp.MustCompile(`\b(?:AX|BE)\d{4}[A-Z0-9+_-]*`)
+var trailingTierModifierRE = regexp.MustCompile(`^(?:\+|(?:PRO|MAX|PLUS|ULTRA|LITE)(?:[^A-Z0-9_]|$))`)
+var zteSeriesPrefixes = []string{"巡天", "问天", "晴天", "星云"}
+
+// HasExplicitBoardCode reports whether s contains an explicit ZTE board/model
+// code such as SR1000, SR7115, E3630, or E2631_T.
+func HasExplicitBoardCode(s string) bool {
+	return explicitBoardCodeRE.MatchString(strings.ToUpper(strings.TrimSpace(s)))
+}
+
+// HasModelIdentifier reports whether s contains an explicit ZTE board code or
+// marketing model code (such as BE3600 Pro+, AX3000 Pro, SR7115, or E3630).
+func HasModelIdentifier(s string) bool {
+	u := strings.ToUpper(strings.TrimSpace(s))
+	return explicitBoardCodeRE.MatchString(u) || marketingModelCodeRE.MatchString(u)
+}
 
 func isTokenBoundaryChar(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '+'
+}
+
+func hasTrailingTierModifier(haystack string, end int) bool {
+	rest := strings.TrimLeft(haystack[end:], " \t-/")
+	if rest == "" {
+		return false
+	}
+	return trailingTierModifierRE.MatchString(rest)
+}
+
+func conflictsSeriesPrefix(p DeviceProfile, haystack string) bool {
+	profSeries := ""
+	for _, s := range zteSeriesPrefixes {
+		if strings.Contains(p.DisplayName, s) {
+			profSeries = s
+			break
+		}
+	}
+	if profSeries == "" {
+		return false
+	}
+	for _, s := range zteSeriesPrefixes {
+		if s != profSeries && strings.Contains(haystack, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSharedBoardCode(code string, profiles []DeviceProfile) bool {
+	want := strings.ToUpper(strings.TrimSpace(code))
+	if want == "" {
+		return false
+	}
+	for _, other := range profiles {
+		for _, shared := range other.SharedBoardTypes {
+			if strings.EqualFold(strings.TrimSpace(shared), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func boardTypeMatchesModel(p DeviceProfile, profiles []DeviceProfile) bool {
+	bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+	if bt == "" {
+		return false
+	}
+	if !isSharedBoardCode(bt, profiles) {
+		return true
+	}
+	normBT := strings.ReplaceAll(bt, "_", "")
+	for _, code := range explicitBoardCodeRE.FindAllString(strings.ToUpper(p.Model), -1) {
+		if strings.ReplaceAll(code, "_", "") == normBT {
+			return true
+		}
+	}
+	return false
+}
+
+func containsMarketingTokenBounded(haystack, tok string) bool {
+	if tok == "" || len(tok) > len(haystack) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], tok)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(tok)
+		leftOK := start == 0 || !isTokenBoundaryChar(haystack[start-1])
+		rightOK := end == len(haystack) || !isTokenBoundaryChar(haystack[end])
+		if leftOK && rightOK && !hasTrailingTierModifier(haystack, end) {
+			return true
+		}
+		offset = start + 1
+	}
 }
 
 // containsTokenBounded reports whether tok appears inside haystack as a
@@ -624,12 +719,26 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 		for _, p := range profiles {
 			for _, rawTok := range tokensFn(p) {
 				tok := strings.ToUpper(strings.TrimSpace(rawTok))
-				// A compact marketing alias such as BE7200Max must not override
-				// a different or unsupported explicit board code in the same label.
-				if hasBoardCode && !explicitBoardCodeRE.MatchString(tok) {
+				if tok == "" || len(tok) <= bestLen {
 					continue
 				}
-				if tok != "" && len(tok) > bestLen && containsTokenBounded(haystack, tok) {
+				tokHasBoard := explicitBoardCodeRE.MatchString(tok)
+				// A compact marketing alias such as BE7200Max must not override
+				// a different or unsupported explicit board code in the same label.
+				if hasBoardCode && !tokHasBoard {
+					continue
+				}
+				if tokHasBoard {
+					if containsTokenBounded(haystack, tok) {
+						best = p
+						bestLen = len(tok)
+					}
+					continue
+				}
+				if conflictsSeriesPrefix(p, haystack) {
+					continue
+				}
+				if containsMarketingTokenBounded(haystack, tok) {
 					best = p
 					bestLen = len(tok)
 				}
@@ -645,6 +754,17 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 		out = append(out, p.Aliases...)
 		return out
 	}
+	// Web/DevInfo model matching excludes shared baseboards whose code differs
+	// from the retail Model (such as E1630 shared by E2631 and SR6105) so
+	// carrier routers like ZXHN E1630 cannot falsely match retail profiles.
+	modelPrimaryTokens := func(p DeviceProfile) []string {
+		out := make([]string, 0, 1+len(p.Aliases))
+		if boardTypeMatchesModel(p, profiles) {
+			out = append(out, p.BoardType)
+		}
+		out = append(out, p.Aliases...)
+		return out
+	}
 	modelTokens := func(p DeviceProfile) []string {
 		return strings.Split(p.Model, "/")
 	}
@@ -652,8 +772,17 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 	if boardUpper != "" {
 		if p, ok := matchLongest(boardUpper, boardTokens); ok {
 			if modelUpper != "" {
-				if mp, ok2 := matchLongest(modelUpper, boardTokens); ok2 && !strings.EqualFold(mp.ID, p.ID) && mp.AcceptsSharedBoardType(boardType) {
-					return mp, true
+				if mp, ok2 := matchLongest(modelUpper, modelPrimaryTokens); ok2 {
+					if !strings.EqualFold(mp.ID, p.ID) && mp.AcceptsSharedBoardType(boardType) {
+						return mp, true
+					}
+					return p, true
+				}
+				// On a shared baseboard (such as E1630 shared by E2631 and SR6105),
+				// an explicit unrecognized Web model code (such as carrier router
+				// "ZXHN E1630") must not be forced onto the retail primary profile.
+				if isSharedBoardCode(p.BoardType, profiles) && explicitBoardCodeRE.MatchString(modelUpper) {
+					return DeviceProfile{}, false
 				}
 			}
 			return p, true
@@ -663,7 +792,7 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 		}
 	}
 	if modelUpper != "" {
-		if p, ok := matchLongest(modelUpper, boardTokens); ok {
+		if p, ok := matchLongest(modelUpper, modelPrimaryTokens); ok {
 			return p, true
 		}
 		if explicitBoardCodeRE.MatchString(modelUpper) {

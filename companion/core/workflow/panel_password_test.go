@@ -107,6 +107,7 @@ func TestResetPanelPasswordFallbackConfigPath(t *testing.T) {
 	origCfg := `{"listen":"0.0.0.0:9099","proxy":{"mode":"hybrid"},"auth":{"setup_complete":true,"password_hash":"old","ha_token":"keep-ha","session_epoch":3}}`
 	tr.files[ConfigPath] = []byte(origCfg)
 	stopped := false
+	var cleanup time.Duration
 	startCmd := ""
 	tr.onRun = func(cmd string) (string, string, int, error) {
 		switch {
@@ -118,7 +119,10 @@ func TestResetPanelPasswordFallbackConfigPath(t *testing.T) {
 			return "Filesystem 1024-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
 		case strings.Contains(cmd, "stop.sh"):
 			stopped = true
+			cleanup = 2 * time.Second
 			return "", "", 0, nil
+		case strings.HasPrefix(cmd, "test -r /proc/self/stat") && cleanup > 0:
+			return "", "", 1, nil
 		case strings.Contains(cmd, "mv "+ConfigPath+".pwtmp "+ConfigPath):
 			tr.files[ConfigPath] = tr.files[ConfigPath+".pwtmp"]
 			return "", "", 0, nil
@@ -131,7 +135,10 @@ func TestResetPanelPasswordFallbackConfigPath(t *testing.T) {
 	deps := Deps{
 		OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
 		Probe:   func(context.Context, string, int, time.Duration) bool { return true },
-		Sleep:   func(context.Context, time.Duration) error { return nil },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			cleanup -= d
+			return ctx.Err()
+		},
 	}
 	res, err := ResetPanelPassword(context.Background(), Request{Host: "192.168.5.1"}, deps,
 		ResetPanelPasswordOptions{Clear: true}, nil)

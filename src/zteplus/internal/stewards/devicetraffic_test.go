@@ -209,6 +209,17 @@ func TestParseStockAliasAndBytesFromLaninfoAndAccessDev(t *testing.T) {
 			<DM name="Active" val="1"/>
 			<DM name="AliasName" val="02:11:22:33:44:04"/>
 			<DM name="DevName" val="Unknown"/>
+			<DM name="BytesReceived" val="8612392799"/>
+			<DM name="ByetsSend" val="84340656622"/>
+		</Row>
+		<Row No="4">
+			<DM name="MACAddress" val="02:11:22:33:44:05"/>
+			<DM name="IPAddress" val="192.168.5.15"/>
+			<DM name="Active" val="1"/>
+			<DM name="HostName" val="nas-wired"/>
+			<DM name="BytesReceived" val="2048"/>
+			<DM name="BytesSend" val="0"/>
+			<DM name="ByetsSend" val="9876543"/>
 		</Row>
 	</Tbl>`
 
@@ -222,8 +233,11 @@ func TestParseStockAliasAndBytesFromLaninfoAndAccessDev(t *testing.T) {
 	if m := links["02:11:22:33:44:03"]; m.StockAlias != "书房温湿度计" {
 		t.Fatalf("row2 should use distinct DevName, got %q", m.StockAlias)
 	}
-	if m := links["02:11:22:33:44:04"]; m.StockAlias != "" {
-		t.Fatalf("row3 should reject MAC/placeholder alias, got %q", m.StockAlias)
+	if m := links["02:11:22:33:44:04"]; m.StockAlias != "" || m.RxBytes != 8612392799 || m.TxBytes != 84340656622 {
+		t.Fatalf("row3 should reject MAC/placeholder alias and parse stock ByetsSend typo, got %+v", m)
+	}
+	if m := links["02:11:22:33:44:05"]; m.RxBytes != 2048 || m.TxBytes != 9876543 {
+		t.Fatalf("row4 should prefer non-zero ByetsSend over zero BytesSend, got %+v", m)
 	}
 
 	// Verify AccessDev AliasName parsing and TruncateDeviceAlias rune boundary safety.
@@ -438,6 +452,19 @@ func TestDeviceTrafficPCDNLocalTransferCrossCheck(t *testing.T) {
 	if it := byMAC(repIncomplete)[macNAS]; !it.PossibleLocalTransfer || !it.PCDNSuspect {
 		t.Fatalf("incomplete WAN coverage must not clear PCDNSuspect: %+v", it)
 	}
+
+	// Case 5: Per-device IgnoreHighUpload clears PCDNSuspect while leaving other devices unaffected.
+	repIgnored := ledger.ReportWithWAN(1, []model.Device{
+		{MAC: macNAS, Alias: "Home NAS", IgnoreHighUpload: true},
+		{MAC: macPCDN, Alias: "Other"},
+	}, 0.80, 512, false, 500*mib, 700*mib)
+	im := byMAC(repIgnored)
+	if it := im[macNAS]; it.PCDNSuspect || !it.IgnoreHighUpload {
+		t.Fatalf("ignored NAS must clear PCDNSuspect and report IgnoreHighUpload=true: %+v", it)
+	}
+	if it := im[macPCDN]; !it.PCDNSuspect || it.IgnoreHighUpload {
+		t.Fatalf("non-ignored device should keep PCDNSuspect=true: %+v", it)
+	}
 }
 
 func TestDeviceTrafficLedgerDayRolledAfterCleanSave(t *testing.T) {
@@ -457,5 +484,301 @@ func TestDeviceTrafficLedgerDayRolledAfterCleanSave(t *testing.T) {
 	now = nextDay
 	if rolled := l.RecordDelta("02:aa:bb:cc:dd:01", 10, 20, "wifi", nextDay); !rolled {
 		t.Fatal("expected day_rolled=true on next day's first traffic even after clean save")
+	}
+}
+
+func TestDeviceTrafficWANBreakdownAccumulatesAndPersists(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:77"
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.Local)
+	now := base
+	ledger := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	ledger.RecordDelta(mac, 10_000, 2_000, "wifi", base)
+	if rolled := ledger.RecordWANDelta(mac, 8_000, 500, base); rolled {
+		t.Fatal("first record of the day must not report day rollover")
+	}
+	now = base.Add(24 * time.Hour)
+	if rolled := ledger.RecordWANDelta(mac, 1_000, 200, now); !rolled {
+		t.Fatal("expected day rollover on the next day's first WAN delta")
+	}
+
+	rep := ledger.Report(7, []model.Device{{MAC: mac, Alias: "NAS", Online: true}}, 0.80, 1, true)
+	if len(rep.Devices) != 1 {
+		t.Fatalf("devices = %d, want 1", len(rep.Devices))
+	}
+	d := rep.Devices[0]
+	if d.RxBytes != 10_000 || d.TxBytes != 2_000 || d.WANRxBytes != 9_000 || d.WANTxBytes != 700 {
+		t.Fatalf("WAN breakdown mismatch: %+v", d)
+	}
+	if len(rep.Daily) != 2 || rep.Daily[0].WANRxBytes != 8_000 || rep.Daily[1].WANRxBytes != 1_000 || rep.Daily[1].WANTxBytes != 200 {
+		t.Fatalf("daily WAN breakdown mismatch: %+v", rep.Daily)
+	}
+
+	// CSV keeps existing columns and appends the two WAN columns at the end.
+	csvBytes := FormatDeviceTrafficCSV(rep)
+	rows, err := csv.NewReader(bytes.NewReader(csvBytes[3:])).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("CSV parse err=%v rows=%d", err, len(rows))
+	}
+	if len(rows[0]) != 17 || rows[0][15] != "外网下载(字节)" || rows[0][16] != "外网上传(字节)" {
+		t.Fatalf("CSV WAN header mismatch: %v", rows[0])
+	}
+	if rows[1][15] != "9000" || rows[1][16] != "700" {
+		t.Fatalf("CSV WAN values mismatch: %v", rows[1])
+	}
+
+	// Snapshot round-trip preserves the WAN fields.
+	path := filepath.Join(t.TempDir(), "device-traffic.json.gz")
+	if err := ledger.Save(path, 0, func(string) (int64, error) { return 20 << 20, nil }, true); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+	if err := reloaded.Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	rep2 := reloaded.Report(7, nil, 0.80, 1, false)
+	if len(rep2.Devices) != 1 || rep2.Devices[0].WANRxBytes != 9_000 || rep2.Devices[0].WANTxBytes != 700 {
+		t.Fatalf("WAN fields lost after reload: %+v", rep2.Devices)
+	}
+	if rep2.Devices[0].RxBytes != 10_000 || rep2.Devices[0].TxBytes != 2_000 {
+		t.Fatalf("total fields changed after reload: %+v", rep2.Devices[0])
+	}
+}
+
+func TestClampWANDeltaBoundsToTotalLedger(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:88"
+	now := time.Date(2027, 1, 1, 9, 0, 0, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	// Seed the device's total ledger: cumulative 1 MiB rx / 2 MiB tx.
+	l.RecordDelta(mac, 1<<20, 2<<20, "wifi", now)
+
+	// A garbage WAN delta (FFE writeback amplification) of 5 GiB per
+	// direction is capped at total + in-flight slack at ingestion, and the
+	// parked excess is bounded by wanPendingCapBytes (4 GiB).
+	rx, tx, rolled := l.ClampWANDelta(mac, 5<<30, 5<<30, now.Add(5*time.Second))
+	if rolled {
+		t.Fatal("same-day clamp must not report day rollover")
+	}
+	wantRx := uint64(1<<20) + wanClampSlackBytes
+	wantTx := uint64(2<<20) + wanClampSlackBytes
+	if rx != wantRx || tx != wantTx {
+		t.Fatalf("clamped credit = rx %d tx %d, want rx %d tx %d", rx, tx, wantRx, wantTx)
+	}
+
+	// Parked excess drains automatically as soon as the total ledger catches up
+	// (bounded by the per-MAC pending cap), without needing another WAN delta.
+	l.RecordDelta(mac, 5<<30, 5<<30, "wifi", now.Add(10*time.Second))
+	rep := l.Report(1, []model.Device{{MAC: mac, Online: true}}, 0.80, 1, false)
+	d := rep.Devices[0]
+	if d.WANRxBytes != wantRx+wanPendingCapBytes || d.WANTxBytes != wantTx+wanPendingCapBytes {
+		t.Fatalf("RecordDelta drain = rx %d tx %d, want rx %d tx %d", d.WANRxBytes, d.WANTxBytes, wantRx+wanPendingCapBytes, wantTx+wanPendingCapBytes)
+	}
+	rx, tx, _ = l.ClampWANDelta(mac, 1, 1, now.Add(15*time.Second))
+	if rx != 1 || tx != 1 {
+		t.Fatalf("subsequent delta = rx %d tx %d, want 1/1", rx, tx)
+	}
+
+	// Invariant: cumulative per-day WAN credit never exceeds the device's
+	// cumulative total ledger plus the in-flight slack.
+	rep = l.Report(1, []model.Device{{MAC: mac, Online: true}}, 0.80, 1, false)
+	d = rep.Devices[0]
+	if d.WANRxBytes > d.RxBytes+wanClampSlackBytes || d.WANTxBytes > d.TxBytes+wanClampSlackBytes {
+		t.Fatalf("WAN credit exceeded total ledger + slack: rx %d/%d tx %d/%d", d.WANRxBytes, d.RxBytes, d.WANTxBytes, d.TxBytes)
+	}
+}
+
+func TestClampWANDeltaHighSpeedBurstNotTruncatedAndIdleDrain(t *testing.T) {
+	now := time.Date(2027, 1, 1, 9, 0, 0, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	// 1) Multi-gigabit burst (200 MiB in 5s) with sufficient total headroom must
+	// not be truncated at wanPendingCapBytes (64 MiB).
+	const fastMAC = "02:aa:bb:cc:dd:91"
+	l.RecordDelta(fastMAC, 500<<20, 500<<20, "port", now)
+	rx, tx, _ := l.ClampWANDelta(fastMAC, 200<<20, 150<<20, now.Add(5*time.Second))
+	if rx != 200<<20 || tx != 150<<20 {
+		t.Fatalf("high-speed burst truncated: rx=%d tx=%d, want 200MiB/150MiB", rx, tx)
+	}
+
+	// 2) Burst arrives before total ledger updates across an idle 20s deviceLoop
+	// window (3 x 200 MiB ticks before RecordDelta catches up with 600 MiB):
+	// must credit all 600 MiB with zero truncation once RecordDelta arrives.
+	const idleMAC = "02:aa:bb:cc:dd:92"
+	rx, tx, _ = l.ClampWANDelta(idleMAC, 200<<20, 0, now.Add(5*time.Second))
+	if rx != wanClampSlackBytes || tx != 0 {
+		t.Fatalf("initial slack credit = %d/%d, want %d/0", rx, tx, wanClampSlackBytes)
+	}
+	rx2, _, _ := l.ClampWANDelta(idleMAC, 200<<20, 0, now.Add(10*time.Second))
+	rx3, _, _ := l.ClampWANDelta(idleMAC, 200<<20, 0, now.Add(15*time.Second))
+	if rx2 != 0 || rx3 != 0 {
+		t.Fatalf("subsequent pre-total ticks leaked credit: %d, %d", rx2, rx3)
+	}
+	l.RecordDelta(idleMAC, 600<<20, 0, "port", now.Add(20*time.Second))
+	rep := l.Report(1, []model.Device{{MAC: idleMAC, Online: true}}, 0.80, 1, false)
+	for _, item := range rep.Devices {
+		if item.MAC == idleMAC {
+			if item.WANRxBytes != 600<<20 {
+				t.Fatalf("idle 20s gigabit burst drained WANRxBytes = %d, want 600MiB", item.WANRxBytes)
+			}
+			return
+		}
+	}
+	t.Fatal("idleMAC missing from report")
+}
+
+func TestClampWANDeltaDayRolloverClearsPending(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:89"
+	now := time.Date(2027, 1, 1, 23, 58, 0, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	l.RecordDelta(mac, 1<<20, 1<<20, "wifi", now)
+	if _, _, rolled := l.ClampWANDelta(mac, 100<<20, 100<<20, now.Add(5*time.Second)); rolled {
+		t.Fatal("same-day clamp must not report day rollover")
+	}
+
+	next := now.Add(24 * time.Hour)
+	rx, tx, rolled := l.ClampWANDelta(mac, 10<<20, 10<<20, next)
+	if !rolled {
+		t.Fatal("expected day rollover")
+	}
+	// New day: fresh bucket, parked old-day deltas dropped, only slack available.
+	if rx != wanClampSlackBytes || tx != wanClampSlackBytes {
+		t.Fatalf("next-day credit = rx %d tx %d, want slack %d", rx, tx, wanClampSlackBytes)
+	}
+}
+
+func TestClampWANDeltaPendingExpires(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:8a"
+	now := time.Date(2027, 1, 1, 9, 0, 0, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	l.RecordDelta(mac, 1<<20, 1<<20, "wifi", now)
+	_, _, _ = l.ClampWANDelta(mac, 500<<20, 0, now.Add(5*time.Second))
+
+	// Parked backlog older than the TTL is discarded instead of credited even
+	// after total headroom opens up.
+	l.RecordDelta(mac, 100<<20, 100<<20, "wifi", now.Add(2*time.Hour))
+	rx, _, _ := l.ClampWANDelta(mac, 1, 1, now.Add(2*time.Hour))
+	if rx != 1 {
+		t.Fatalf("credit after TTL expiry = %d, want 1 (parked backlog dropped)", rx)
+	}
+}
+
+func TestClampWANDeltaRepeatedTicksNeverExceedSlackAndTTLDoesNotExtend(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:8b"
+	now := time.Date(2027, 1, 1, 9, 0, 0, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	l.RecordDelta(mac, 1<<20, 1<<20, "wifi", now)
+	rx, tx, _ := l.ClampWANDelta(mac, 500<<20, 500<<20, now.Add(5*time.Second))
+	want := uint64(1<<20) + wanClampSlackBytes
+	if rx != want || tx != want {
+		t.Fatalf("first tick credit = %d/%d, want %d/%d", rx, tx, want, want)
+	}
+
+	// Repeated ticks while total ledger is unchanged must credit 0 (never leak +8 MiB/tick)
+	// and must not keep extending the pending backlog TTL indefinitely.
+	for step := 1; step <= 10; step++ {
+		rx, tx, _ = l.ClampWANDelta(mac, 500<<20, 500<<20, now.Add(time.Duration(step)*5*time.Minute))
+		if rx != 0 || tx != 0 {
+			t.Fatalf("step %d leaked WAN credit beyond slack: rx=%d tx=%d", step, rx, tx)
+		}
+	}
+
+	// Past 1 hour from initial park: backlog must expire despite intermediate ticks.
+	later := now.Add(wanPendingTTL + 2*time.Minute)
+	l.RecordDelta(mac, 200<<20, 200<<20, "wifi", later)
+	rx, tx, _ = l.ClampWANDelta(mac, 100, 200, later)
+	if rx != 100 || tx != 200 {
+		t.Fatalf("credit after TTL with periodic heartbeats = %d/%d, want 100/200", rx, tx)
+	}
+}
+
+func TestClampWANDeltaDayRolloverViaRecordDeltaClearsPending(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:8c"
+	now := time.Date(2027, 1, 1, 23, 59, 55, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+
+	l.RecordDelta(mac, 1<<20, 1<<20, "wifi", now)
+	_, _, _ = l.ClampWANDelta(mac, 100<<20, 100<<20, now.Add(1*time.Second))
+
+	// Total ledger crosses midnight first (2s loop before 5s WAN loop).
+	next := now.Add(10 * time.Second) // 2027-01-02 00:00:05
+	if !l.RecordDelta(mac, 50<<20, 50<<20, "wifi", next) {
+		t.Fatal("expected RecordDelta to observe day rollover")
+	}
+	rx, tx, _ := l.ClampWANDelta(mac, 1024, 2048, next.Add(1*time.Second))
+	if rx != 1024 || tx != 2048 {
+		t.Fatalf("new-day WAN credit leaked yesterday pending backlog: rx=%d tx=%d, want 1024/2048", rx, tx)
+	}
+}
+
+func TestClearTraffic(t *testing.T) {
+	const mac = "02:aa:bb:cc:dd:8b"
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.Local)
+	l := NewDeviceTrafficLedger(func() time.Time { return now }, 30)
+	day1 := now.Add(-24 * time.Hour)
+
+	// Yesterday and today both accumulate total + WAN bytes.
+	l.RecordDelta(mac, 1<<20, 2<<20, "wifi", day1)
+	_, _, _ = l.ClampWANDelta(mac, 100<<20, 200<<20, day1.Add(time.Minute))
+	l.RecordDelta(mac, 3<<20, 4<<20, "wifi", now)
+	_, _, _ = l.ClampWANDelta(mac, 150<<20, 250<<20, now.Add(time.Minute))
+
+	// WAN scope: both days' WAN fields zeroed, totals intact.
+	if got := l.ClearTraffic("wan", 0); got != 2 {
+		t.Fatalf("ClearTraffic(wan) cleared %d entries, want 2", got)
+	}
+	if l.Dirty() != true {
+		t.Fatal("clear should mark the ledger dirty")
+	}
+	rep := l.Report(7, []model.Device{{MAC: mac, Online: true}}, 0.80, 1, true)
+	d := rep.Devices[0]
+	if d.RxBytes != 4<<20 || d.TxBytes != 6<<20 {
+		t.Fatalf("totals lost after WAN clear: %+v", d)
+	}
+	if d.WANRxBytes != 0 || d.WANTxBytes != 0 || len(rep.Daily) != 2 {
+		t.Fatalf("WAN fields not fully cleared: %+v daily=%+v", d, rep.Daily)
+	}
+
+	// Parked WAN deltas are dropped by a clear.
+	l.ClampWANDelta(mac, 400<<20, 0, now.Add(2*time.Minute)) // parks most of it
+	if got := l.ClearTraffic("wan", 0); got != 1 {
+		t.Fatalf("ClearTraffic(wan) after re-accumulate cleared %d, want 1", got)
+	}
+	rx, _, _ := l.ClampWANDelta(mac, 1, 1, now.Add(3*time.Minute))
+	if rx != 1 {
+		t.Fatalf("parked delta survived clear: credited %d, want 1 (fresh slack only)", rx)
+	}
+
+	// days=1 restricts clearing to today only.
+	l.ClearTraffic("wan", 0)
+	l.RecordDelta(mac, 8<<20, 8<<20, "wifi", day1)
+	_, _, _ = l.ClampWANDelta(mac, 4<<20, 4<<20, day1.Add(2*time.Minute))
+	l.RecordDelta(mac, 16<<20, 16<<20, "wifi", now)
+	l.ClampWANDelta(mac, 32<<20, 32<<20, now.Add(4*time.Minute))
+	if got := l.ClearTraffic("wan", 1); got != 1 {
+		t.Fatalf("ClearTraffic(wan, days=1) cleared %d, want 1 (today only)", got)
+	}
+	rep = l.Report(7, []model.Device{{MAC: mac, Online: true}}, 0.80, 1, true)
+	if rep.Devices[0].WANRxBytes != 4<<20 {
+		t.Fatalf("yesterday's WAN bytes must survive days=1 clear: %+v", rep.Devices[0])
+	}
+
+	// all scope removes day entries entirely.
+	if got := l.ClearTraffic("all", 0); got != 2 {
+		t.Fatalf("ClearTraffic(all) cleared %d entries, want 2", got)
+	}
+	rep = l.Report(7, nil, 0.80, 1, false)
+	if len(rep.Devices) != 0 || len(rep.Daily) != 0 {
+		t.Fatalf("ledger not empty after clear all: %+v %+v", rep.Devices, rep.Daily)
+	}
+	l.dirty = false
+	if got := l.ClearTraffic("all", 0); got != 0 {
+		t.Fatalf("clear on empty ledger returned %d, want 0", got)
+	}
+	if l.Dirty() {
+		t.Fatal("clearing an already-empty ledger must not dirty the snapshot")
 	}
 }

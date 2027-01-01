@@ -421,6 +421,65 @@ func TestProbeSR7420ProPorts(t *testing.T) {
 	}
 }
 
+func TestRefreshSR7420WANRole(t *testing.T) {
+	const brif = "/sys/class/net/br0/brif"
+	const ports = "eth0 2500M\neth1 2500M\neth2 2500M\neth3 2500M\neth4 10G\n"
+	f := &fakeFS{
+		files: map[string]string{
+			"/proc/capability/boardtype":   "type: SR7420\n",
+			"/proc/capability/ethernetmac": ports + "wan_lport: 0\n",
+		},
+		dirs:  map[string][]string{brif: {"wlan0", "eth1", "eth2", "eth3", "eth4"}},
+		stats: map[string]bool{"/sys/class/net/eth0": true, "/sys/class/net/eth4": true},
+	}
+	ctx := context.Background()
+	p := Probe(ctx, f, nil)
+	if !p.EnableLiveWAN(f, "br0", "") {
+		t.Fatal("expected live port roles")
+	}
+	if len(p.Ports) != 5 || p.Ports[0].Role != "wan" || p.Ports[4].Role != "lan" {
+		t.Fatalf("factory layout: %+v", p.Ports)
+	}
+	f.dirs[brif] = []string{"eth3", "wlan4", "eth0", "eth1", "eth2"}
+	RefreshDynamic(ctx, &p, f, nil)
+	if p.Ports[0].Role != "lan" || p.Ports[4].Role != "wan" || p.Ports[4].MaxSpeedMbps != 10000 || p.Ports[4].LinkUp {
+		t.Fatalf("unplugged SFP+ WAN: %+v", p.Ports)
+	}
+	f.dirs[brif] = append(f.dirs[brif], "eth4")
+	RefreshDynamic(ctx, &p, f, nil)
+	for _, port := range p.Ports {
+		if port.Role != "lan" {
+			t.Fatalf("bridged port still marked as WAN in AP mode: %+v", p.Ports)
+		}
+	}
+	f.dirs[brif] = []string{"eth1", "eth2", "eth3", "eth4"}
+	RefreshDynamic(ctx, &p, f, nil)
+	if p.Ports[0].Role != "wan" || p.Ports[4].Role != "lan" {
+		t.Fatalf("return to routed mode: %+v", p.Ports)
+	}
+}
+
+func TestBridgePortScope(t *testing.T) {
+	const ports = "eth0 2500M\neth1 2500M\neth2 2500M\neth3 2500M\neth4 10G\n"
+	for _, tc := range []struct{ board, rows string }{
+		{"SR7100", ports + "wan_lport: 0\n"},
+		{"SR7410", ports + "wan_lport: 0\n"},
+		{"SR7420", ports},
+		{"SR7420", ports + "wan_lport: 0\nwan_lport: 0\n"},
+		{"SR7420", ports + "eth4 10G\nwan_lport: 0\n"},
+		{"SR7420", "eth0 2500M\neth1 2500M\neth2 2500M\neth4 10G\nwan_lport: 0\n"},
+	} {
+		f := &fakeFS{
+			files: map[string]string{"/proc/capability/boardtype": "type: " + tc.board, "/proc/capability/ethernetmac": tc.rows},
+			dirs:  map[string][]string{"/sys/class/net/br0/brif": {"eth0", "eth1", "eth2", "eth3"}},
+			stats: map[string]bool{"/sys/class/net/eth4": true},
+		}
+		if p := Probe(context.Background(), f, nil); p.EnableLiveWAN(f, "br0", "") || p.Ports[0].Role != "wan" {
+			t.Fatalf("unverified inventory changed: %+v", p.Ports)
+		}
+	}
+}
+
 func TestProbeSR1010WiredOnly5x25GAndUSB3(t *testing.T) {
 	fs := &fakeFS{
 		files: map[string]string{
@@ -818,4 +877,113 @@ func TestDetectBridgeWANPortAndApply(t *testing.T) {
 			t.Fatalf("failed ApplyWANPort mutated ports: %+v", ports)
 		}
 	})
+}
+
+func sr7410SilkPorts() []EthPort {
+	return []EthPort{
+		{Name: "eth0", MaxSpeedMbps: 2500, Role: "wan"},
+		{Name: "eth1", MaxSpeedMbps: 2500, Role: "lan"},
+		{Name: "eth2", MaxSpeedMbps: 1000, Role: "lan"},
+		{Name: "eth3", MaxSpeedMbps: 1000, Role: "lan"},
+		{Name: "eth4", MaxSpeedMbps: 1000, Role: "lan"},
+	}
+}
+
+func TestParseDeviceSummaryPorts(t *testing.T) {
+	raw := `<Tbl name="DevInfo"><Row No="0"><DM name="DeviceSummary" val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN"/></Row></Tbl>`
+	got := ParseDeviceSummaryPorts([]byte(raw))
+	if len(got) != 5 || got[0] != "E-1-LAN4" || got[3] != "E-2.5-LAN1" || got[4] != "W-2.5-WAN" {
+		t.Fatalf("DeviceSummary tokens = %v", got)
+	}
+	rev := `<Tbl name="DevInfo"><Row No="0"><DM val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN" name="DeviceSummary"/></Row></Tbl>`
+	if gotRev := ParseDeviceSummaryPorts([]byte(rev)); len(gotRev) != 5 || gotRev[4] != "W-2.5-WAN" {
+		t.Fatalf("reversed-attr DeviceSummary tokens = %v", gotRev)
+	}
+	for _, bad := range []string{"", `<DM name="ModelName" val="ZXSLC SR7410"/>`, `<DM name="DeviceSummary" val=""/>`} {
+		if g := ParseDeviceSummaryPorts([]byte(bad)); len(g) != 0 {
+			t.Fatalf("unexpected tokens for %q: %v", bad, g)
+		}
+	}
+}
+
+func TestApplyPortSilkMapsStockSilkscreenToPorts(t *testing.T) {
+	ports := sr7410SilkPorts()
+	raw := []byte(`<DM name="DeviceSummary" val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN"/>`)
+	if !ApplyPortSilk(ports, raw, "eth0") {
+		t.Fatal("ApplyPortSilk rejected the SR7410 layout")
+	}
+	want := map[string]string{
+		"eth0": "W-2.5-WAN",
+		"eth1": "E-2.5-LAN1",
+		"eth2": "E-1-LAN2",
+		"eth3": "E-1-LAN3",
+		"eth4": "E-1-LAN4",
+	}
+	for _, p := range ports {
+		if p.PortSummary != want[p.Name] {
+			t.Fatalf("port %s silk = %q, want %q", p.Name, p.PortSummary, want[p.Name])
+		}
+	}
+	m := PortSilkMap(ports)
+	if len(m) != 5 || m["eth0"] != "W-2.5-WAN" {
+		t.Fatalf("PortSilkMap = %v", m)
+	}
+}
+
+func TestApplyPortSilkFailsClosedOnSpeedOrLayoutMismatch(t *testing.T) {
+	// Rated speed must agree: declaring eth1 at 1G with a 2.5G LAN1 token fails.
+	ports := sr7410SilkPorts()
+	ports[1].MaxSpeedMbps = 1000
+	if ApplyPortSilk(ports, []byte(`<DM name="DeviceSummary" val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN"/>`), "eth0") {
+		t.Fatal("speed mismatch must not be applied")
+	}
+	for _, p := range ports {
+		if p.PortSummary != "" {
+			t.Fatalf("failed apply leaked silk: %+v", p)
+		}
+	}
+	// Token count must match the port count.
+	ports = sr7410SilkPorts()
+	if ApplyPortSilk(ports, []byte(`<DM name="DeviceSummary" val="W-2.5-WAN,E-2.5-LAN1"/>`), "eth0") {
+		t.Fatal("short DeviceSummary must not be applied")
+	}
+	// Duplicate/missing WAN tokens or duplicate LAN indices are rejected.
+	ports = sr7410SilkPorts()
+	if ApplyPortSilk(ports, []byte(`<DM name="DeviceSummary" val="W-2.5-WAN,W-2.5-WAN,E-1-LAN1,E-1-LAN2,E-1-LAN3"/>`), "eth0") {
+		t.Fatal("duplicate WAN token must not be applied")
+	}
+	ports = sr7410SilkPorts()
+	if ApplyPortSilk(ports, []byte(`<DM name="DeviceSummary" val="W-2.5-WAN,E-2.5-LAN1,E-1-LAN2,E-1-LAN2,E-1-LAN4"/>`), "eth0") {
+		t.Fatal("duplicate LAN index must not be applied")
+	}
+	// Unknown WAN port leaves every port unlabelled.
+	ports = sr7410SilkPorts()
+	if ApplyPortSilk(ports, []byte(`<DM name="DeviceSummary" val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN"/>`), "eth9") {
+		t.Fatal("unmapped WAN port must not be applied")
+	}
+}
+
+func TestLoadPortSilkReadsDevInfo(t *testing.T) {
+	ports := sr7410SilkPorts()
+	cmd := fakeCmd{out: map[string]string{
+		"sendcmd 1 DB p DevInfo": `<Tbl name="DevInfo"><Row No="0"><DM name="DeviceSummary" val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN"/></Row></Tbl>`,
+	}}
+	if !LoadPortSilk(context.Background(), cmd, ports, "eth0") {
+		t.Fatal("LoadPortSilk failed on a valid DevInfo row")
+	}
+	if ports[0].PortSummary != "W-2.5-WAN" || ports[4].PortSummary != "E-1-LAN4" {
+		t.Fatalf("LoadPortSilk assigned %+v", ports)
+	}
+	// A firmware without DeviceSummary leaves ports untouched.
+	ports2 := sr7410SilkPorts()
+	cmd2 := fakeCmd{out: map[string]string{"sendcmd 1 DB p DevInfo": `<DM name="ModelName" val="ZXSLC SR7410"/>`}}
+	if LoadPortSilk(context.Background(), cmd2, ports2, "eth0") {
+		t.Fatal("missing DeviceSummary must not be applied")
+	}
+	if ports2[0].PortSummary != "" {
+		t.Fatalf("unexpected silk without DeviceSummary: %+v", ports2[0])
+	}
+	if LoadPortSilk(context.Background(), nil, ports2, "eth0") {
+		t.Fatal("nil runner must be a no-op")
+	}
 }

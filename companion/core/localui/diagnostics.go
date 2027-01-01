@@ -18,6 +18,7 @@ import (
 type DiagnosticInspectSummary struct {
 	ProfileID        string   `json:"profile_id,omitempty"`
 	SupportTier      string   `json:"support_tier,omitempty"`
+	Unregistered     bool     `json:"unregistered,omitempty"`
 	Model            string   `json:"model,omitempty"`
 	RawModel         string   `json:"raw_model,omitempty"`
 	BoardType        string   `json:"board_type,omitempty"`
@@ -487,6 +488,7 @@ func buildDiagnosticReport(in diagnosticBuildInput) DiagnosticReport {
 	reportIPMap := &diagIPRedactor{}
 	if ins := in.LastInspect; ins != nil {
 		out := &DiagnosticInspectSummary{
+			Unregistered:     ins.Unregistered,
 			WebOK:            ins.WebOK,
 			TelnetPortOpen:   ins.Telnet.Enabled,
 			SSHOpen:          ins.SSH.Open,
@@ -669,7 +671,14 @@ func renderDiagnosticMarkdown(rep DiagnosticReport) string {
 	if rep.Inspect != nil {
 		ins := rep.Inspect
 		b.WriteString("\n#### 最近一次路由器检测\n")
-		fmt.Fprintf(&b, "- **档案**：`%s`\n", firstNonEmpty(ins.ProfileID, "auto"))
+		switch {
+		case ins.Unregistered && ins.ProfileID == "":
+			b.WriteString("- **档案**：`unregistered`（未登记机型）\n")
+		case ins.Unregistered && ins.ProfileID != "":
+			fmt.Fprintf(&b, "- **档案**：`%s`（未登记机型强行套用）\n", ins.ProfileID)
+		default:
+			fmt.Fprintf(&b, "- **档案**：`%s`\n", firstNonEmpty(ins.ProfileID, "auto"))
+		}
 		if ins.SupportTier != "" {
 			fmt.Fprintf(&b, "- **支持层级**：`%s`\n", ins.SupportTier)
 		}

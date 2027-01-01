@@ -221,6 +221,20 @@ if [ -f "$MARKER" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 4b. Restore nf_conntrack_acct=0 only if zteplus recorded ownership.
+# ---------------------------------------------------------------------------
+CONNTRACK_ACCT_MARKER="$RUN_DIR/conntrack-acct-owned"
+if [ -f "$CONNTRACK_ACCT_MARKER" ]; then
+  if [ "$($BB cat /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null)" = "1" ]; then
+    $BB echo 0 >/proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null || true
+  fi
+  if [ "$($BB cat /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null)" = "0" ]; then
+    log "nf_conntrack_acct restored to 0"
+    $BB rm -f "$CONNTRACK_ACCT_MARKER"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # 5. Verify: no capture residue, SEC_GUARD still intact, ip_forward=0.
 # ---------------------------------------------------------------------------
 rc=0

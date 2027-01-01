@@ -62,10 +62,27 @@ func TestMeshNodeOnlineEvidence(t *testing.T) {
 			}
 			n := topo.Nodes[0]
 			// The attached client is only reported while its node is online.
-			if n.Online != tc.online || topo.OnlineCount != want || n.ClientCount != want || n.IP != tc.ip || probed != tc.probed {
+			if n.Online != tc.online || topo.OnlineCount != want || n.ClientCount != want || n.IP != tc.ip || probed != tc.probed || n.StockOffline {
 				t.Fatalf("probed=%v online_count=%d node=%+v", probed, topo.OnlineCount, n)
 			}
 		})
+	}
+}
+
+func TestMeshNodeStockOfflineWhenProbeOnlyAndZeroClients(t *testing.T) {
+	cfg := `<Tbl name="MultiAPCfg" RowCount="1"><Row No="0"><DM name="Mode" val="2"/><DM name="Enable" val="1"/></Row></Tbl>`
+	p1905 := `<Tbl name="P1905DeviceInfo" RowCount="1"><Row No="0"><DM name="MacAddr" val="aa:bb:cc:00:00:01"/><DM name="ModelName" val="ZXSLC SR7310"/><DM name="Active" val="0"/></Row></Tbl>`
+	lan := `<Tbl name="LaninfoDev" RowCount="1"><Row No="0"><DM name="MACAddress" val="aa:bb:cc:00:00:01"/><DM name="IPAddress" val="192.0.2.11"/><DM name="Active" val="0"/><DM name="DevMeshType" val="2"/><DM name="InterfaceType" val="1"/><DM name="Interface" val="eth2"/></Row></Tbl>`
+	probe := func([]string) map[string]string {
+		return map[string]string{"aa:bb:cc:00:00:01": "192.0.2.11"}
+	}
+	topo := parseMeshTopology(cfg, p1905, lan, time.Now(), probe)
+	if topo == nil || len(topo.Nodes) != 1 {
+		t.Fatalf("unexpected topology: %+v", topo)
+	}
+	n := topo.Nodes[0]
+	if !n.Online || !n.StockOffline || n.ClientCount != 0 {
+		t.Fatalf("expected online=true stock_offline=true client_count=0, got %+v", n)
 	}
 }
 

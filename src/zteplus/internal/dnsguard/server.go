@@ -575,8 +575,27 @@ func (s *Server) serveUDP(c *net.UDPConn, closed <-chan struct{}) {
 	}
 }
 
+func sleepAcceptBackoff(delay time.Duration, closed <-chan struct{}) (next time.Duration, stopped bool) {
+	if delay <= 0 {
+		delay = 5 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-closed:
+		return 0, true
+	case <-timer.C:
+	}
+	next = delay * 2
+	if next > 100*time.Millisecond {
+		next = 100 * time.Millisecond
+	}
+	return next, false
+}
+
 func (s *Server) serveTCP(l net.Listener, closed <-chan struct{}) {
 	defer s.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -584,9 +603,15 @@ func (s *Server) serveTCP(l net.Listener, closed <-chan struct{}) {
 			case <-closed:
 				return
 			default:
-				continue
 			}
+			var stopped bool
+			backoff, stopped = sleepAcceptBackoff(backoff, closed)
+			if stopped {
+				return
+			}
+			continue
 		}
+		backoff = 0
 		select {
 		case s.tcpSem <- struct{}{}:
 			if !s.startTCPWorker(conn) {
@@ -696,6 +721,7 @@ func (s *Server) serveUpstreamUDP(c *net.UDPConn, closed <-chan struct{}) {
 
 func (s *Server) serveUpstreamTCP(l net.Listener, closed <-chan struct{}) {
 	defer s.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -703,9 +729,15 @@ func (s *Server) serveUpstreamTCP(l net.Listener, closed <-chan struct{}) {
 			case <-closed:
 				return
 			default:
-				continue
 			}
+			var stopped bool
+			backoff, stopped = sleepAcceptBackoff(backoff, closed)
+			if stopped {
+				return
+			}
+			continue
 		}
+		backoff = 0
 		select {
 		case s.tcpSem <- struct{}{}:
 			if !s.startTCPWorker(conn) {

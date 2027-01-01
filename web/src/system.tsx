@@ -14,13 +14,15 @@ import {
   Network,
   Pin,
   Plus,
+  Power,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-preact'
 import { lazy, Suspense } from 'preact/compat'
-import { api, useRemote, waitAndReload } from './api'
+import { api, formatApiError, useRemote, waitAndReload, waitForServerAndReload } from './api'
 import { cpuAllowance, cpuList } from './cpu'
 import { formatMeshBackhaul, formatMeshSummary, meshAdminURL } from './mesh'
 import { MeshNodeModal } from './mesh-modal'
@@ -57,6 +59,7 @@ import {
 } from './ui'
 import { HealthCenter } from './health-center'
 import { DiagnosticsCard, UpdateCard } from './maintenance'
+import { detectHomeScreenPlatform, homeScreenHint, isStandaloneDisplay } from './webapp'
 
 const Notifications = lazy(() => import('./notifications'))
 
@@ -99,6 +102,10 @@ type Info = {
   firmware_baseline: string
   dev_mock: boolean
   hardware?: HardwareProfile
+  features?: {
+    service_restart?: boolean
+    system_reboot?: boolean
+  }
   limits: {
     resource_tier?: ResourceTier
     core_memory_limit_mb: number
@@ -991,6 +998,11 @@ function AboutCard() {
           开源许可说明
         </Button>
       </div>
+      {!isStandaloneDisplay() && (
+        <small class="muted">
+          独立应用入口：{homeScreenHint(detectHomeScreenPlatform())}
+        </small>
+      )}
       <small class="muted">
         当前版本 v{ver}{commit ? `（${commit}）` : ''} · 本项目为独立社区开源项目，与中兴通讯（ZTE）无任何官方关联。
       </small>
@@ -1010,11 +1022,154 @@ function resolveSystemTab(tab?: string): Tab {
   return 'status'
 }
 
+export type SystemPowerAction = 'restart' | 'reboot'
+
+export function buildSystemPowerRequest(action: SystemPowerAction) {
+  return {
+    path: action === 'reboot' ? '/system/reboot' : '/system/restart',
+    body: { confirm: true },
+    initialDelayMs: action === 'reboot' ? 15000 : 3000,
+    timeoutMs: action === 'reboot' ? 180000 : 60000,
+    retryDelayMs: action === 'reboot' ? 2500 : 1200,
+  }
+}
+
+function SystemPowerModal({
+  info,
+  updatePending,
+  close,
+}: {
+  info?: Info
+  updatePending?: boolean
+  close: () => void
+}) {
+  const [busyAction, setBusyAction] = useState<SystemPowerAction | ''>('')
+  const [pendingAction, setPendingAction] = useState<SystemPowerAction | ''>('')
+  const [elapsedSec, setElapsedSec] = useState(0)
+  const [error, setError] = useState('')
+  const cancelWaitRef = useRef<(() => void) | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      cancelWaitRef.current?.()
+      cancelWaitRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!pendingAction) {
+      setElapsedSec(0)
+      return
+    }
+    const startedAt = Date.now()
+    setElapsedSec(0)
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [pendingAction])
+
+  const canRestart = info?.features?.service_restart ?? !info?.dev_mock
+  const canReboot = info?.features?.system_reboot ?? !info?.dev_mock
+
+  async function trigger(kind: SystemPowerAction) {
+    if (busyAction || pendingAction) return
+    setError('')
+    setBusyAction(kind)
+    const req = buildSystemPowerRequest(kind)
+    try {
+      await api(req.path, 'POST', req.body, { timeoutMs: 15000 })
+      if (!mountedRef.current) return
+      setBusyAction('')
+      setPendingAction(kind)
+      cancelWaitRef.current?.()
+      cancelWaitRef.current = waitForServerAndReload({
+        initialDelayMs: req.initialDelayMs,
+        timeoutMs: req.timeoutMs,
+        retryDelayMs: req.retryDelayMs,
+      })
+    } catch (e) {
+      if (!mountedRef.current) return
+      setBusyAction('')
+      setError(formatApiError(e))
+    }
+  }
+
+  return (
+    <Modal title="重启服务或路由器" close={close} busy={!!busyAction || !!pendingAction}>
+      {pendingAction ? (
+        <div class="stack">
+          <div class="inset stack tight" role="status">
+            <b>{pendingAction === 'reboot' ? '正在安全重启路由器…' : '正在重启 ZTEPlus 面板服务…'}</b>
+            <small>
+              {pendingAction === 'reboot'
+                ? '已开始停止插件、保存今日流量并同步闪存与 USB 数据，请勿断电。全屋网络与 Wi-Fi 将中断约 1–2 分钟，重新连上路由器网络后页面将自动刷新。'
+                : '正在原地热重启 ZTEPlus 面板与插件，原厂 Wi-Fi 与宽带不会断线，预计 2–5 秒后自动刷新页面。'}
+            </small>
+            <small class="muted">已等待 {elapsedSec} 秒，正在等待服务恢复…</small>
+          </div>
+          <div class="modal-foot">
+            <Button icon={<RefreshCw />} onClick={() => location.reload()}>手动刷新</Button>
+          </div>
+        </div>
+      ) : (
+        <div class="stack">
+          {updatePending && (
+            <div class="hint amber" role="status">
+              新版本正在试运行中，请先在「系统更新」中确认保留或回退后再执行重启。
+            </div>
+          )}
+          {!canRestart && !canReboot && (
+            <small class="muted">当前运行环境不支持直接重启（如演示模式）。</small>
+          )}
+          <Failure error={error} />
+          <div class="inset power-option">
+            <div class="stack tight">
+              <b>重启面板服务</b>
+              <small>仅重启 ZTEPlus 面板与插件，约 2–5 秒恢复，原厂 Wi-Fi 与宽带不断线。</small>
+            </div>
+            <Button
+              icon={<RefreshCw />}
+              busy={busyAction === 'restart'}
+              disabled={!!busyAction || !!updatePending || !canRestart}
+              onClick={() => void trigger('restart')}
+            >
+              重启服务
+            </Button>
+          </div>
+          <div class="inset power-option">
+            <div class="stack tight">
+              <b>重启路由器</b>
+              <small>先安全停止插件并保存今日流量与闪存数据，全屋网络与 Wi-Fi 将中断约 1–2 分钟。</small>
+            </div>
+            <Button
+              kind="danger"
+              icon={<Power />}
+              busy={busyAction === 'reboot'}
+              disabled={!!busyAction || !!updatePending || !canReboot}
+              onClick={() => void trigger('reboot')}
+            >
+              立即重启
+            </Button>
+          </div>
+          <div class="modal-foot">
+            <Button disabled={!!busyAction} onClick={close}>取消</Button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
 export default function System() {
   const { status, sample, reload, openOnboarding, tab: contextTab, setTab } = useConsole()
   const [local, setLocal] = useState<Tab>(() => resolveSystemTab(contextTab))
   const [advOpen, setAdvOpen] = useState(() => location.hash === '#health-center')
   const [activeMeshNodeId, setActiveMeshNodeId] = useState('')
+  const [powerOpen, setPowerOpen] = useState(false)
   const userToggledAdv = useRef(false)
   const meshNodes = status.mesh?.nodes ?? []
   const activeMeshNode = activeMeshNodeId ? meshNodes.find((n) => n.id === activeMeshNodeId) : undefined
@@ -1145,6 +1300,11 @@ export default function System() {
                   busy={wizardAction.busy}
                   onClick={() =>
                     void wizardAction.run(async () => {
+                      try {
+                        if (typeof localStorage !== 'undefined') localStorage.setItem('zteplus_onboarding_seen', '1')
+                      } catch {
+                        /* ignore private-mode storage errors */
+                      }
                       await api('/system/onboarding', 'POST', { action: 'reopen' })
                       await reload()
                       openOnboarding()
@@ -1152,6 +1312,12 @@ export default function System() {
                   }
                 >
                   快速引导
+                </Button>
+                <Button
+                  icon={<Power />}
+                  onClick={() => setPowerOpen(true)}
+                >
+                  重启
                 </Button>
                 <a
                   class="btn"
@@ -1217,7 +1383,7 @@ export default function System() {
                     const adminURL = node.online ? meshAdminURL(node.ip) : ''
                     const meta = [
                       formatMeshBackhaul(node),
-                      node.online ? `${count(node.client_count)} 台终端` : '',
+                      node.online && !node.stock_offline ? `${count(node.client_count)} 台终端` : '',
                       node.online && (node.uptime_seconds ?? 0) > 0 ? `在线 ${uptime(node.uptime_seconds!)}` : '',
                       node.parent_name && (node.hops ?? 1) > 1 ? `经由 ${node.parent_name}` : '',
                     ].filter(Boolean)
@@ -1236,7 +1402,7 @@ export default function System() {
                         }}
                       >
                         <div class="system-mesh-card-top">
-                          <i class={`mesh-dot ${node.online ? 'on' : 'off'}`} />
+                          <i class={`mesh-dot ${node.online ? (node.stock_offline ? 'warn' : 'on') : 'off'}`} />
                           <div class="system-mesh-card-id">
                             <b class="truncate">{node.name}</b>
                             {node.model && node.model !== node.name && <small class="truncate">{node.model}</small>}
@@ -1269,6 +1435,13 @@ export default function System() {
             )}
           </section>
           {activeMeshNode && <MeshNodeModal node={activeMeshNode} close={() => setActiveMeshNodeId('')} />}
+          {powerOpen && (
+            <SystemPowerModal
+              info={info.data}
+              updatePending={!!status.update_pending}
+              close={() => setPowerOpen(false)}
+            />
+          )}
           <UpdateCard />
           <BackupCard />
           <DiagnosticsCard hardware={hw} />

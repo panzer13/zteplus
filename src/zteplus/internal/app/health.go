@@ -3,6 +3,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -145,9 +148,51 @@ func (a *App) inspectHealth() {
 	} else {
 		a.condition("clock_unsynced", clockUnsyncedMessage, false)
 	}
+	a.trimRuntimeDaemonLog(c.RuntimeDir)
 	a.health.mu.Lock()
 	a.health.checked = time.Now().Unix()
 	a.health.mu.Unlock()
+}
+
+const (
+	daemonLogMaxBytes  int64 = 512 << 10 // rotate daemon.log on tmpfs above 512 KiB
+	daemonLogKeepBytes int64 = 128 << 10 // keep last 128 KiB in daemon.log.prev
+)
+
+// trimRuntimeDaemonLog bounds <RuntimeDir>/logs/daemon.log during long uptimes
+// so repeated warning logs can never fill tmpfs. Because init.sh opens the log
+// with O_APPEND (>>), truncating in place resets subsequent writes to offset 0
+// immediately for both new installs and OTA-upgraded routers.
+func (a *App) trimRuntimeDaemonLog(runtimeDir string) {
+	if runtimeDir == "" {
+		return
+	}
+	trimDaemonLogFile(filepath.Join(runtimeDir, "logs", "daemon.log"), daemonLogMaxBytes, daemonLogKeepBytes)
+}
+
+func trimDaemonLogFile(logPath string, maxBytes, keepBytes int64) bool {
+	if logPath == "" || maxBytes <= 0 {
+		return false
+	}
+	fi, err := os.Lstat(logPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= maxBytes {
+		return false
+	}
+	if keepBytes > 0 {
+		if f, err := os.Open(logPath); err == nil {
+			start := fi.Size() - keepBytes
+			if start < 0 {
+				start = 0
+			}
+			if _, serr := f.Seek(start, io.SeekStart); serr == nil {
+				if tail, rerr := io.ReadAll(io.LimitReader(f, keepBytes)); rerr == nil && len(tail) > 0 {
+					_ = util.AtomicWriteFile(logPath+".prev", tail, 0o600)
+				}
+			}
+			_ = f.Close()
+		}
+	}
+	return os.Truncate(logPath, 0) == nil
 }
 
 func (a *App) upstreamFailureActive() bool {

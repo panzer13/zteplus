@@ -203,6 +203,10 @@ func (s *server) handleSSHKeyRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := s.requestFromConfig()
+	if err := s.unregisteredWriteError(r, req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	if strings.TrimSpace(req.SSHKeyPath) == "" {
 		req.SSHKeyPath = s.effectiveSSHKeyForDisplay(req)
 	}
@@ -275,8 +279,17 @@ func (s *server) handleMigrationExport(w http.ResponseWriter, r *http.Request) {
 	}
 	includeSnapshots := r.URL.Query().Get("include_snapshots") == "1" ||
 		strings.EqualFold(r.URL.Query().Get("include_snapshots"), "true")
-	wd := s.effectiveWorkDir(s.config().WorkDir)
-	zipBytes, manifest, err := ExportMigrationBundle(wd, s.version, includeSnapshots)
+	cfg := s.config()
+	wd := s.effectiveWorkDir(cfg.WorkDir)
+	var extraKeyPaths []string
+	if _, hasQueryKey := r.URL.Query()["active_key_file"]; hasQueryKey {
+		if qk := strings.TrimSpace(r.URL.Query().Get("active_key_file")); isSafeSingleSegment(qk) {
+			extraKeyPaths = append(extraKeyPaths, filepath.Join(wd, "uploads", qk))
+		}
+	} else if ak := strings.TrimSpace(cfg.SSHKeyPath); ak != "" {
+		extraKeyPaths = append(extraKeyPaths, ak)
+	}
+	zipBytes, manifest, err := ExportMigrationBundleWithKeys(wd, s.version, includeSnapshots, extraKeyPaths)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

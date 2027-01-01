@@ -54,9 +54,15 @@
   function apiFetch(path, opts) {
     var reqOpts = opts ? Object.assign({}, opts) : {};
     reqOpts.credentials = "same-origin";
+    var headers = Object.assign({}, reqOpts.headers || {});
     if (sessionToken) {
-      var headers = Object.assign({}, reqOpts.headers || {});
       headers["X-ZTEPlus-Token"] = sessionToken;
+    }
+    if (typeof isUnregisteredPinned === "function" && typeof forceTrySessionKey === "function" && typeof state !== "undefined" &&
+      isUnregisteredPinned(state.lastInspect) && state.forceTryAckKey && state.forceTryAckKey === forceTrySessionKey(state.lastInspect)) {
+      headers["X-ZTEPlus-Force-Try"] = "1";
+    }
+    if (Object.keys(headers).length) {
       reqOpts.headers = headers;
     }
     return fetch(path, reqOpts);
@@ -160,6 +166,7 @@
     },
     pendingUpload: null,
     cookieAuthOK: true,
+    forceTryAckKey: "",
   };
 
   function $(id) { return document.getElementById(id); }
@@ -847,6 +854,10 @@
     if (typeof sessionToken === "string" && sessionToken) {
       reqHeaders["X-ZTEPlus-Token"] = sessionToken;
     }
+    if (typeof isUnregisteredPinned === "function" && typeof forceTrySessionKey === "function" && typeof state !== "undefined" &&
+      isUnregisteredPinned(state.lastInspect) && state.forceTryAckKey && state.forceTryAckKey === forceTrySessionKey(state.lastInspect)) {
+      reqHeaders["X-ZTEPlus-Force-Try"] = "1";
+    }
     return fetch(path, {
       method: "POST",
       credentials: "same-origin",
@@ -1496,6 +1507,7 @@
         if ($("gateProfile") && state.profile.profile_id) {
           $("gateProfile").value = state.profile.profile_id;
         }
+        syncGateProfileHint();
         $("rememberPassword").checked = state.profile.remember_password !== false;
         $("autoBackup").checked = state.profile.auto_backup !== false;
       }
@@ -1581,7 +1593,7 @@
     var pkgNote = $("preset-pkg-note");
     if (pkgNote) {
       if (!caps.can_install) {
-        pkgNote.textContent = TIER1_BLOCKED_REASON;
+        pkgNote.textContent = capabilityBlockedReason(caps);
       } else if (isLite) {
         var liteName = liteArtifactNameForCaps(caps);
         var hasLite = !!(($("zteplusXz") && $("zteplusXz").value.trim()) || defaultLitePackageForCaps(d, caps));
@@ -1598,7 +1610,7 @@
     var keyNote = $("preset-key-note");
     if (keyNote) {
       if (!caps.can_ssh) {
-        keyNote.textContent = TIER1_BLOCKED_REASON;
+        keyNote.textContent = capabilityBlockedReason(caps);
         keyNote.title = "";
       } else {
         var activeKey = $("sshKey").value.trim() || (d && d.default_key) || "";
@@ -1616,6 +1628,72 @@
 
   var TIER1_BLOCKED_REASON = "该机型不支持扩展空间与自启平台，仅支持基础模式（配置备份校验、开关 Telnet 与导入备份还原）";
   var LITE_BETA_BLOCKED_REASON = "轻量版暂不支持工具箱免配置重置面板密码；已知密码请在 :9099 内修改，忘记密码可在工具箱勾选「重置为默认配置」修复重装";
+  var UNREGISTERED_BLOCKED_REASON = "当前设备型号暂未登记适配，自动识别模式已停用写入操作；可导出脱敏排障报告提交适配，或由熟悉硬件的玩家在登录页高级选项手动固定同平台档案后自担风险尝试";
+
+  function isUnregisteredAuto(data) {
+    return !!(data && data.unregistered && !data.profile_id);
+  }
+
+  function isUnregisteredPinned(data) {
+    return !!(data && data.unregistered && data.profile_id);
+  }
+
+  function syncGateProfileHint() {
+    var hint = $("gateProfileHint");
+    var sel = $("gateProfile");
+    if (!hint || !sel) { return; }
+    var val = sel.value || "auto";
+    if (val === "auto") {
+      hint.hidden = true;
+      hint.textContent = "";
+      return;
+    }
+    hint.textContent = "已手动固定机型档案；如对未登记设备强行套用，存在配置/分区不兼容风险，操作需自行承担后果。";
+    hint.hidden = false;
+  }
+
+  function forceTrySessionKey(data) {
+    if (!data) { return ""; }
+    return String(data.host || "") + "|" + String(data.model || "") + "|" + String(data.profile_id || "");
+  }
+
+  function confirmForceTryIfNeeded(actionKind) {
+    var data = state.lastInspect;
+    if (!isUnregisteredPinned(data)) {
+      return Promise.resolve(true);
+    }
+    var key = forceTrySessionKey(data);
+    if (key && state.forceTryAckKey === key) {
+      return Promise.resolve(true);
+    }
+    var profMeta = findProfileMeta(data.profile_id);
+    var profName = (profMeta && profMeta.display_name) ? profMeta.display_name : data.profile_id;
+    var reported = data.model ? String(data.model) : "未识别型号";
+    return confirmDialog(
+      "未登记机型强行套用风险提示与免责声明",
+      "检测到路由器上报型号「" + reported + "」不在「" + profName + "」的已登记适配范围内。\n继续执行属于实验性强行套用，请确认你已了解该设备的芯片、分区布局与风险。",
+      true,
+      {
+        kind: "list",
+        tone: "warn",
+        heading: "风险与免责须知",
+        items: [
+          "设备上报型号：" + reported + "（未登记适配）",
+          "当前强行套用档案：" + profName + "（" + data.profile_id + "）",
+          "底层安全兜底：写入前仍会强制校验原厂 config.bin 解码与往返冷备，密钥不符会自动中止",
+          "免责声明：不同机型在内存、闪存分区或自启机制上可能不兼容，强行写入可能导致配置异常、功能失效或需要重置路由器，继续操作即表示你愿自行承担全部风险与后果",
+        ],
+      },
+      false,
+      "已知晓风险，继续操作",
+      "我已知晓该机型未登记适配，强行套用存在风险，愿意自行承担全部后果"
+    ).then(function (ok) {
+      if (ok && key) {
+        state.forceTryAckKey = key;
+      }
+      return ok;
+    });
+  }
 
   var ACTION_CAPABILITY = {
     "quick-full": "can_install",
@@ -1773,6 +1851,7 @@
   }
 
   function capabilityBlockedReason(caps) {
+    if (caps && caps.tier === "unregistered") { return UNREGISTERED_BLOCKED_REASON; }
     return (caps && caps.tier === "lite_beta") ? LITE_BETA_BLOCKED_REASON : TIER1_BLOCKED_REASON;
   }
 
@@ -1811,6 +1890,22 @@
   }
 
   function resolveEffectiveCapabilities(data) {
+    if (isUnregisteredAuto(data)) {
+      return {
+        tier: "unregistered",
+        can_plugin_rescue: false,
+        can_ssh: false,
+        can_manage_ssh_keys: false,
+        ssh_authorized_keys_path: "",
+        can_install: false,
+        install_product: "",
+        lite_artifact_name: "",
+        can_reset_panel_password: false,
+        can_stock_tuning: false,
+        can_lock_upgrade: false,
+        can_restore_standard: false,
+      };
+    }
     if (data && typeof data === "object") {
       if (data.capabilities && typeof data.capabilities === "object") {
         return normalizeCapabilities(data.capabilities);
@@ -1899,7 +1994,7 @@
       descEl.textContent = isLite
         ? "在 /status/zteplus-lite 隔离目录安装轻量增强控制台，不修改原厂系统分区。"
         : (caps && !caps.can_install
-          ? TIER1_BLOCKED_REASON
+          ? capabilityBlockedReason(caps)
           : "在路由器扩展空间安装增强控制台，不修改原厂系统分区。");
     }
     var zteInput = $("zteplusXz");
@@ -2085,11 +2180,26 @@
       }
     }
 
+    var backupBtn = $("btn-backup");
+    if (backupBtn) {
+      if (caps.tier === "unregistered") {
+        backupBtn.disabled = true;
+        backupBtn.title = UNREGISTERED_BLOCKED_REASON;
+      } else if (!state.busy) {
+        backupBtn.disabled = false;
+        backupBtn.title = "";
+      }
+    }
+
     var fullBtns = document.querySelectorAll('button[data-action="restore-full"]');
     var cleanStock = loggedIn && !zteInstalled && !zteRunning && !sshOpen && !sshAuthed && !telnetOpen;
     for (var f = 0; f < fullBtns.length; f++) {
       var fb = fullBtns[f];
-      if (cleanStock && !restoreCfgVal) {
+      if (caps.tier === "unregistered") {
+        fb.disabled = true;
+        fb.textContent = "彻底恢复原厂（会重启）";
+        fb.title = UNREGISTERED_BLOCKED_REASON;
+      } else if (cleanStock && !restoreCfgVal) {
         fb.disabled = true;
         fb.textContent = "彻底恢复原厂（当前已是原厂）";
         fb.title = "当前已是原厂状态；如需导入旧备份，请展开上方选择文件";
@@ -2103,7 +2213,10 @@
     var telnetOnBtn = $("btn-telnet-on");
     var telnetOffBtn = $("btn-telnet-off");
     if (telnetOnBtn) {
-      if (telnetKnown && telnetOpen) {
+      if (caps.tier === "unregistered") {
+        telnetOnBtn.disabled = true;
+        telnetOnBtn.title = UNREGISTERED_BLOCKED_REASON;
+      } else if (telnetKnown && telnetOpen) {
         telnetOnBtn.disabled = true;
         telnetOnBtn.title = "Telnet 当前已开启";
       } else {
@@ -2112,7 +2225,10 @@
       }
     }
     if (telnetOffBtn) {
-      if (telnetKnown && !telnetOpen) {
+      if (caps.tier === "unregistered") {
+        telnetOffBtn.disabled = true;
+        telnetOffBtn.title = UNREGISTERED_BLOCKED_REASON;
+      } else if (telnetKnown && !telnetOpen) {
         telnetOffBtn.disabled = true;
         telnetOffBtn.title = "Telnet 当前已关闭";
       } else {
@@ -2201,6 +2317,26 @@
       pill.textContent = "待核对";
       title.textContent = "尚未登录原厂管理页或 SSH";
       text.textContent = "请核对设备、管理地址和登录信息后再检测。端口状态不能证明设备已恢复原厂。";
+      return;
+    }
+
+    if (isUnregisteredAuto(data)) {
+      box.hidden = false;
+      box.className = "guide warn";
+      pill.textContent = "未登记机型";
+      title.textContent = data.model ? ("当前设备「" + data.model + "」暂未登记适配") : "当前设备暂未登记适配";
+      text.textContent = "自动识别已停止套用默认机型，避免误写配置。可点击顶部「排障报告」导出脱敏信息提交适配；熟悉硬件且确认同平台的玩家，可在连接页「高级选项 → 路由器机型档案」手动指定固定机型后自担风险尝试。";
+      return;
+    }
+
+    if (isUnregisteredPinned(data)) {
+      var pinnedMeta = findProfileMeta(data.profile_id);
+      var pinnedLabel = (pinnedMeta && pinnedMeta.display_name) ? pinnedMeta.display_name : data.profile_id;
+      box.hidden = false;
+      box.className = "guide warn";
+      pill.textContent = "强行套用（风险自负）";
+      title.textContent = "正在强行套用 " + pinnedLabel;
+      text.textContent = "设备上报型号「" + (data.model || "未知") + "」未登记在该档案范围内。工具箱写入前仍会强制校验原厂 config.bin 解码与往返冷备，但不同机型的分区、内存与自启机制可能不兼容，继续操作需自行承担风险。";
       return;
     }
 
@@ -2516,9 +2652,21 @@
     var profilePill = $("profile-pill");
     var profMeta = findProfileMeta(data.profile_id);
     if (profilePill) {
-      if (data.profile_id) {
+      if (isUnregisteredAuto(data)) {
+        profilePill.className = "tag warn";
+        profilePill.textContent = data.model ? ("未登记机型 · " + data.model) : "未登记机型";
+        profilePill.title = "当前设备型号尚未登记适配，自动识别未套用其他机型档案";
+        profilePill.hidden = false;
+      } else if (isUnregisteredPinned(data)) {
+        var forcedLabel = (profMeta && profMeta.display_name) ? profMeta.display_name : data.profile_id;
+        profilePill.className = "tag warn";
+        profilePill.textContent = "未登记机型 · 强行套用 " + forcedLabel;
+        profilePill.title = "已手动固定档案 " + data.profile_id + " 强行尝试（风险自负）";
+        profilePill.hidden = false;
+      } else if (data.profile_id) {
         var pinned = !!(state.profile && state.profile.profile_pinned);
         var profLabel = (profMeta && profMeta.display_name) ? profMeta.display_name : data.profile_id;
+        profilePill.className = "tag info";
         profilePill.textContent = profLabel + " · " + (pinned ? "手动" : "自动识别");
         profilePill.title = "当前机型档案：" + data.profile_id + (profMeta && profMeta.firmware_min ? ("（最低支持固件 " + profMeta.firmware_min + "）") : "");
         profilePill.hidden = false;
@@ -2649,7 +2797,7 @@
     }
     var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches);
     var upgLabel = incomplete ? "读取不完整" : totalSwitches === 0
-      ? (sshAuthed ? "未读取" : "待检测")
+      ? (sshAuthed ? "未读取" : "需 SSH 检测")
       : (openSwitches === 0 ? ("已全部关闭 (" + totalSwitches + "/" + totalSwitches + ")") : ("开启 (" + openSwitches + "/" + totalSwitches + " 项)"));
     var upgCls = incomplete ? "warn" : totalSwitches === 0 ? "muted-v" : (openSwitches === 0 ? "ok" : "warn");
 
@@ -2661,7 +2809,7 @@
     var sshUpgPill = $("ssh-upgrade-pill");
     if (sshUpgPill) {
       sshUpgPill.textContent = incomplete ? "读取不完整" : totalSwitches === 0
-        ? "待检测"
+        ? (sshAuthed ? "未读取" : "需 SSH 检测")
         : (openSwitches === 0 ? "当前已关闭" : ("开启 " + openSwitches + " 项"));
       sshUpgPill.className = "tag " + (upgCls === "ok" ? "ok" : (upgCls === "warn" ? "warn" : "neutral"));
     }
@@ -2678,6 +2826,9 @@
       } else if (totalSwitches > 0) {
         upgDesc.textContent = "当前仍有 " + openSwitches + " 项原厂自动升级开关处于开启状态，建议立即关闭，避免固件静默更新覆盖 SSH 或插件。";
         upgBtn.textContent = "立即关闭原厂自动升级";
+      } else if (!sshAuthed) {
+        upgDesc.textContent = "关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件（需先登录 SSH 才能检测当前状态）。";
+        upgBtn.textContent = "关闭原厂自动升级";
       } else {
         upgDesc.textContent = "关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件。";
         upgBtn.textContent = "关闭原厂自动升级";
@@ -3046,6 +3197,7 @@
       $("connect-form").hidden = true;
     }
     appendLog("正在验证路由器原厂密码并检测状态…");
+    state.forceTryAckKey = "";
 
     return post("/api/connect", {
       host: host,
@@ -3281,6 +3433,11 @@
 
   function runRescue(action, item, originalHost) {
     if (state.busy) { return; }
+    if (action !== "status" && isUnregisteredAuto(state.lastInspect)) {
+      setRunBadge("未登记机型", "warn");
+      appendLog("提示: " + UNREGISTERED_BLOCKED_REASON);
+      return Promise.resolve();
+    }
     var host = $("gateHost").value.trim();
     var profile = state.connected ? ((state.lastInspect || {}).profile_id || ($("gateProfile") && $("gateProfile").value)) : ($("gateProfile") && $("gateProfile").value);
     if (!profile || profile === "auto") { profile = (state.profile || {}).active_profile_id || ""; }
@@ -3303,7 +3460,11 @@
     };
     var message = messages[action];
     setBusy(true);
-    var proceed = action === "status" ? Promise.resolve(true) : confirmDialog(message[0], message[1], action === "remove" || action === "disable-all");
+    var forceGate = action === "status" ? Promise.resolve(true) : confirmForceTryIfNeeded("plugins-" + action);
+    var proceed = forceGate.then(function (ackOK) {
+      if (!ackOK) { return false; }
+      return action === "status" ? true : confirmDialog(message[0], message[1], action === "remove" || action === "disable-all");
+    });
     return proceed.then(function (ok) {
       if (!ok) { return null; }
       $("rescue-items").textContent = "";
@@ -3324,6 +3485,11 @@
   function runAction(kind) {
     if (kind.indexOf("plugins-") === 0) { return runRescue(kind.slice(8)); }
     if (state.busy) { return Promise.resolve(); }
+    if (isUnregisteredAuto(state.lastInspect)) {
+      setRunBadge("未登记机型", "warn");
+      appendLog("提示: " + UNREGISTERED_BLOCKED_REASON);
+      return Promise.resolve();
+    }
     if (state.lastInspect && state.lastInspect.ssh && state.lastInspect.ssh.host_key_changed &&
       (kind === "quick-full" || kind === "quick-ssh" || kind === "install" || kind === "ssh" || kind === "upgrade-router")) {
       showToast("路由器 SSH 主机指纹已变更，请先点击「信任新主机指纹」", "warn");
@@ -3344,6 +3510,19 @@
       if ($("restoreConfig")) { $("restoreConfig").focus(); }
       return Promise.resolve();
     }
+    if (isUnregisteredPinned(state.lastInspect) && kind !== "backup") {
+      return confirmForceTryIfNeeded(kind).then(function (ackOK) {
+        if (!ackOK) {
+          appendLog("强行套用未登记机型：已取消");
+          return null;
+        }
+        return runActionAfterForceTry(kind, effCaps);
+      });
+    }
+    return runActionAfterForceTry(kind, effCaps);
+  }
+
+  function runActionAfterForceTry(kind, effCaps) {
     resetRun();
     setBusy(true);
     var start = saveConfig(true);
@@ -3375,7 +3554,7 @@
       var titleMap = {
         "quick-full": "一键安装 ZTEPlus",
         "install": "安装 ZTEPlus",
-        "upgrade-router": "平滑升级路由器端",
+        "upgrade-router": "更新路由器端",
         "quick-ssh": "仅开启 SSH",
         "ssh": "固化 / 修复 SSH",
         "telnet-on": "开启 Telnet",
@@ -3386,7 +3565,7 @@
       var summaryMap = {
         "quick-full": "将自动备份原厂配置、开启公钥 SSH 并安装 ZTEPlus 控制台。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "install": "将自动备份原厂配置并安装 ZTEPlus 控制台。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
-        "upgrade-router": "将自动备份并平滑升级路由器端 ZTEPlus，保留原有密码和规则。\n期间路由器会重启一次，断网约 1–2 分钟。",
+        "upgrade-router": "将自动备份并更新路由器端 ZTEPlus，保留原有密码和规则。\n期间路由器会重启一次，断网约 1–2 分钟。",
         "quick-ssh": "将自动备份原厂配置并开启局域网公钥 SSH，完成后关闭临时 Telnet。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "ssh": "将自动备份原厂配置并开启局域网公钥 SSH，完成后关闭临时 Telnet。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "telnet-on": "将自动备份原厂配置并开启临时 Telnet（23 端口）。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
@@ -3540,8 +3719,8 @@
           return installWithConfirm(
             kind,
             builtUpgrade.payload,
-            "平滑升级路由器端：已取消",
-            "开始从已验签的在线清单平滑升级路由器端…"
+            "更新路由器端：已取消",
+            "开始从已验签的在线清单更新路由器端…"
           );
         }
         case "quick-ssh":
@@ -3986,28 +4165,47 @@
       }
     }
 
+    if (isUnregisteredAuto(state.lastInspect)) {
+      errBox.textContent = UNREGISTERED_BLOCKED_REASON;
+      errBox.hidden = false;
+      return;
+    }
+
     $("panel-pw-dialog").close("ok");
-    resetRun();
-    setBusy(true);
-    appendLog(clearMode ? "正在清空 ZTEPlus 面板密码…" : "正在重置 ZTEPlus 面板密码…");
-    saveConfig(true)
-      .then(function () {
-        return post("/api/panel-password", clearMode ? { clear: true } : { new_password: newPw });
-      })
-      .then(function (res) {
-        $("panelNewPw").value = "";
-        $("panelConfirmPw").value = "";
-        if (!res.ok) { throw new Error(res.error || "重置失败"); }
-        setRunBadge("密码已重置", "ok");
-        appendLog(clearMode
-          ? "面板密码已清空，下次打开 ZTEPlus 控制台时将提示设置新密码。"
-          : "面板密码已重置生效，旧登录状态已清除。");
-      })
-      .catch(function (err) {
-        setRunBadge("重置失败", "warn");
-        appendLog("错误: " + err.message);
-      })
-      .then(function () { setBusy(false); });
+    function runPanelPasswordReset() {
+      resetRun();
+      setBusy(true);
+      appendLog(clearMode ? "正在清空 ZTEPlus 面板密码…" : "正在重置 ZTEPlus 面板密码…");
+      saveConfig(true)
+        .then(function () {
+          return post("/api/panel-password", clearMode ? { clear: true } : { new_password: newPw });
+        })
+        .then(function (res) {
+          $("panelNewPw").value = "";
+          $("panelConfirmPw").value = "";
+          if (!res.ok) { throw new Error(res.error || "重置失败"); }
+          setRunBadge("密码已重置", "ok");
+          appendLog(clearMode
+            ? "面板密码已清空，下次打开 ZTEPlus 控制台时将提示设置新密码。"
+            : "面板密码已重置生效，旧登录状态已清除。");
+        })
+        .catch(function (err) {
+          setRunBadge("重置失败", "warn");
+          appendLog("错误: " + err.message);
+        })
+        .then(function () { setBusy(false); });
+    }
+    if (isUnregisteredPinned(state.lastInspect)) {
+      confirmForceTryIfNeeded("panel-password").then(function (ackOK) {
+        if (!ackOK) {
+          appendLog("强行套用未登记机型：已取消重置面板密码");
+          return;
+        }
+        runPanelPasswordReset();
+      });
+      return;
+    }
+    runPanelPasswordReset();
   }
 
   function renderPlanBox(plan) {
@@ -4122,7 +4320,7 @@
     box.hidden = false;
   }
 
-  function confirmDialog(title, text, danger, plan, infoOnly, okLabel) {
+  function confirmDialog(title, text, danger, plan, infoOnly, okLabel, ackText) {
     var dialog = $("confirm-dialog");
     if (dialog.open) { return Promise.resolve(false); }
     // Android Back / Esc may close the dialog without changing returnValue.
@@ -4132,15 +4330,39 @@
     renderPlanBox(plan || null);
     var cancelBtn = $("dialog-cancel");
     var okBtn = $("dialog-ok");
+    var ackWrap = $("dialog-ack-wrap");
+    var ackBox = $("dialog-ack");
+    var ackSpan = $("dialog-ack-text");
+    var requireAck = !infoOnly && !!ackText && !!ackWrap && !!ackBox;
     if (cancelBtn) { cancelBtn.hidden = !!infoOnly; }
     if (okBtn) {
       var defaultLabel = infoOnly ? "知道了" : ((plan && plan.will_reboot) ? "确认执行（会重启）" : "确认执行");
       okBtn.textContent = okLabel || defaultLabel;
       okBtn.className = infoOnly ? "primary small" : (danger ? "danger small" : "primary small");
+      okBtn.disabled = requireAck;
+    }
+    function syncAck() {
+      if (okBtn && requireAck) {
+        okBtn.disabled = !ackBox.checked;
+      }
+    }
+    if (ackWrap && ackBox) {
+      ackWrap.hidden = !requireAck;
+      ackBox.checked = false;
+      if (ackSpan) { ackSpan.textContent = requireAck ? String(ackText) : ""; }
+      if (requireAck) {
+        ackBox.addEventListener("change", syncAck);
+      }
     }
     return new Promise(function (resolve) {
       function done() {
         dialog.removeEventListener("close", done);
+        if (ackBox && requireAck) {
+          ackBox.removeEventListener("change", syncAck);
+          ackBox.checked = false;
+        }
+        if (ackWrap) { ackWrap.hidden = true; }
+        if (okBtn) { okBtn.disabled = false; }
         renderPlanBox(null);
         resolve(dialog.returnValue === "ok");
       }
@@ -4362,6 +4584,12 @@
         cleanTag.className = "tag ok";
         cleanTag.textContent = "纯净原厂";
         head.appendChild(cleanTag);
+      } else if (it.stock_uu_pending === true) {
+        var uuTag = document.createElement("span");
+        uuTag.className = "tag warn";
+        uuTag.textContent = "原厂 UU 待核实";
+        uuTag.title = "检测到 QdUUplugindEnable=1（与原厂网易 UU 共用字段），允许选择恢复与迁移；实际还原时将核验原厂 UU 备份状态";
+        head.appendChild(uuTag);
       } else if (it.clean_stock === false) {
         var snapTag = document.createElement("span");
         snapTag.className = "tag warn";
@@ -4381,7 +4609,9 @@
       if (it.model) { metaParts.push(it.model); }
       if (it.firmware) { metaParts.push((it.firmware_recorded ? "" : "设备记录提示 ") + it.firmware); }
       if (it.host) { metaParts.push(it.host); }
-      if (it.clean_stock === false) {
+      if (it.stock_uu_pending === true) {
+        metaParts.push("原厂 UU 开关开启（还原时按设备实测状态核验）");
+      } else if (it.clean_stock === false) {
         metaParts.push("含已装插件/非出厂态（仅作留底，不用于导入覆盖原厂）");
       }
       if (metaParts.length) {
@@ -4409,16 +4639,36 @@
       var actions = document.createElement("div");
       actions.className = "row tight vault-item-actions";
 
-      if (it.download_url && state.capabilities.download_supported) {
-        var exp = document.createElement("a");
-        exp.className = "btn-link ghost tiny";
-        exp.href = it.download_url;
-        exp.setAttribute("download", "");
-        exp.textContent = "导出";
-        actions.appendChild(exp);
+      if (state.capabilities.download_supported) {
+        if (it.bundle_download_url) {
+          var expZip = document.createElement("a");
+          expZip.className = "btn-link ghost tiny";
+          expZip.href = it.bundle_download_url;
+          expZip.setAttribute("download", "");
+          expZip.title = "导出完整备份包（含 config.bin 与同机身份清单），卸载重装或换机后可通过「导入迁移包」完整恢复同机校验";
+          expZip.textContent = "导出 (.zip)";
+          actions.appendChild(expZip);
+
+          if (it.download_url) {
+            var expBin = document.createElement("a");
+            expBin.className = "btn-link ghost tiny";
+            expBin.href = it.download_url;
+            expBin.setAttribute("download", "");
+            expBin.title = "仅下载裸 config.bin（供中兴原厂管理页面直接导入；不含同机清单）";
+            expBin.textContent = "原厂 .bin";
+            actions.appendChild(expBin);
+          }
+        } else if (it.download_url) {
+          var exp = document.createElement("a");
+          exp.className = "btn-link ghost tiny";
+          exp.href = it.download_url;
+          exp.setAttribute("download", "");
+          exp.textContent = "导出 .bin";
+          actions.appendChild(exp);
+        }
       }
 
-      if (it.config_bin_path && it.clean_stock !== false) {
+      if (it.config_bin_path && (it.clean_stock !== false || it.stock_uu_pending === true)) {
         var useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "ghost tiny";
@@ -4553,6 +4803,7 @@
           syncGatePasswordPlaceholder();
         }
         if ($("gateProfile")) { $("gateProfile").value = p.profile_id || "auto"; }
+        syncGateProfileHint();
         if (p.effective_work_dir) {
           if ($("gateWorkDir")) { $("gateWorkDir").placeholder = "默认 " + p.effective_work_dir; }
         }
@@ -4779,8 +5030,7 @@
     var isIOS = isIOSPlatform();
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
     var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
-    var selfLabel = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
-    if (selfBtn) { selfBtn.textContent = selfLabel; }
+    if (selfBtn) { selfBtn.textContent = isAndroid ? "更新工具箱 APK" : "更新工具箱"; }
 
     var lastTimeNote = state.lastUpdateCheckAt
       ? (" 上次成功检查：" + formatTimestamp(state.lastUpdateCheckAt) + "。")
@@ -4825,7 +5075,7 @@
         lines.push("工具箱当前 " + curTool + " 已是最新");
       }
       if (info.router_update_available) {
-        lines.push("路由器端 " + routerName + " 可平滑升级至 " + latestRouter);
+        lines.push("路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留全部配置）");
       } else if (info.current_router_version) {
         lines.push("路由器端 " + routerName + " v" + info.current_router_version.replace(/^v/i, "") + " 已是最新");
       }
@@ -4840,8 +5090,19 @@
       text.textContent = "当前工具箱 " + curTool + routerNote + " 已是最新版本（" + cloudNote + "，已通过签名校验）。" + lastTimeNote;
     }
 
-    if (selfBtn) { selfBtn.hidden = !canSelfUpdate; }
-    if (upgBtn) { upgBtn.hidden = !(info.router_update_available && state.connected && effCaps.can_install); }
+    var canUpgradeRouterAbout = !!(info.router_update_available && state.connected && effCaps.can_install);
+    if (selfBtn) {
+      selfBtn.textContent = canUpgradeRouterAbout
+        ? (isAndroid ? "先更新工具箱 APK" : "先更新工具箱")
+        : (isAndroid ? "更新工具箱 APK" : "更新工具箱");
+      selfBtn.className = "primary small";
+      selfBtn.hidden = !canSelfUpdate;
+    }
+    if (upgBtn) {
+      upgBtn.textContent = "更新路由器端";
+      upgBtn.className = canSelfUpdate ? "ghost small" : "primary small";
+      upgBtn.hidden = !canUpgradeRouterAbout;
+    }
   }
 
   function renderUpdateInfo(info, checkErr) {
@@ -4865,41 +5126,56 @@
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
     var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
     var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && !isIOS && (!isAndroid || state.capabilities.can_install_apk));
+    var canUpgradeRouter = !!(info.router_update_available && effCaps.can_install);
 
     if (pill) {
       pill.textContent = "发现 " + bannerVer;
       pill.hidden = false;
     }
     if (banner) {
-      var parts = [];
-      if (info.router_update_available) {
-        parts.push("路由器端 " + routerName + " 可平滑升级至 " + latestRouter + "（保留密码、规则与配置）");
-      } else if (info.current_router_version) {
-        parts.push("路由器端 " + routerName + " v" + info.current_router_version.replace(/^v/i, "") + " 已是最新");
-      }
-      if (info.tool_update_available) {
-        if (canSelfUpdate) {
-          parts.push(isAndroid
-            ? ("工具箱已有新版 " + latest + "（支持 App 内验签下载并唤起系统覆盖安装，保留全部冷备与密钥）")
-            : ("工具箱已有新版 " + latest + "（支持通过官方数字签名校验后原地更新并重启）"));
-        } else if (isIOS) {
-          parts.push("工具箱客户端已有新版 " + latest + "（请前往发行版页面下载新版 IPA 覆盖安装）");
+      var routerLatestPrefix = (!info.router_update_available && info.current_router_version)
+        ? ("路由器端 " + routerName + " v" + info.current_router_version.replace(/^v/i, "") + " 已是最新；")
+        : "";
+      var detailText = "";
+      if (canSelfUpdate && canUpgradeRouter) {
+        detailText = isAndroid
+          ? ("建议先更新工具箱 APK（保留冷备与密钥），再更新路由器端 " + routerName + " " + latestRouter + "（保留全部配置）；已通过签名校验。")
+          : ("建议先更新工具箱（自动重启），再更新路由器端 " + routerName + " " + latestRouter + "（保留全部配置）；已通过签名校验。");
+      } else if (canUpgradeRouter) {
+        if (info.tool_update_available) {
+          detailText = isIOS
+            ? ("工具箱已有新版 " + latest + "（请前往发行版下载新版 IPA 覆盖安装）；路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留全部配置）。")
+            : ("工具箱已有新版 " + latest + "；路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留全部配置）。");
         } else {
-          parts.push("工具箱客户端已有新版 " + latest);
+          detailText = "路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留密码、规则与配置，已通过签名校验）。";
         }
+      } else if (canSelfUpdate) {
+        detailText = routerLatestPrefix + (isAndroid
+          ? ("工具箱可更新至 " + latest + "（App 内验签下载并覆盖安装，保留全部冷备与密钥）。")
+          : ("工具箱可更新至 " + latest + "（原地更新并自动重启，保留全部备份与密钥）。"));
+      } else if (info.tool_update_available) {
+        detailText = routerLatestPrefix + (isIOS
+          ? ("工具箱已有新版 " + latest + "，请前往发行版页面下载新版 IPA 覆盖安装。")
+          : ("工具箱已有新版 " + latest + "，请前往发行版页面下载更新。"));
+      } else {
+        detailText = "路由器端 " + routerName + " 已有新版 " + latestRouter + "。";
       }
-      if (info.used_mirror) {
-        parts.push("已通过签名校验");
-      }
-      $("update-banner-title").textContent = "发现可更新版本 " + bannerVer;
-      $("update-banner-detail").textContent = parts.join("；");
+      $("update-banner-title").textContent = "发现新版本 " + bannerVer;
+      $("update-banner-detail").textContent = detailText;
       var selfBtn = $("btn-self-update-tool");
       if (selfBtn) {
-        selfBtn.textContent = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
+        selfBtn.textContent = canUpgradeRouter
+          ? (isAndroid ? "先更新工具箱 APK" : "先更新工具箱")
+          : (isAndroid ? "更新工具箱 APK" : "更新工具箱");
+        selfBtn.className = "primary small";
         selfBtn.hidden = !canSelfUpdate;
       }
       var upgBtn = $("btn-upgrade-router");
-      if (upgBtn) { upgBtn.hidden = !(info.router_update_available && effCaps.can_install); }
+      if (upgBtn) {
+        upgBtn.textContent = "更新路由器端";
+        upgBtn.className = canSelfUpdate ? "ghost small" : "primary small";
+        upgBtn.hidden = !canUpgradeRouter;
+      }
       var relLink = $("btn-release-page");
       if (relLink) {
         if (info.release_page_url) {
@@ -5121,11 +5397,24 @@
 
   function removeAuthorizedKey(item) {
     if (!item || !item.fingerprint || state.busy) { return; }
-    confirmDialog(
-      "移除已授权 SSH 公钥",
-      "确认移除公钥「" + (item.comment || item.fingerprint) + "」？\n移除后对应设备将无法登录，当前设备和网络不受影响。",
-      true
-    ).then(function (confirmed) {
+    if (isUnregisteredAuto(state.lastInspect)) {
+      showToast(UNREGISTERED_BLOCKED_REASON, "warn");
+      return;
+    }
+    var preGate = isUnregisteredPinned(state.lastInspect)
+      ? confirmForceTryIfNeeded("ssh-key-remove")
+      : Promise.resolve(true);
+    preGate.then(function (ackOK) {
+      if (!ackOK) {
+        appendLog("强行套用未登记机型：已取消移除公钥");
+        return false;
+      }
+      return confirmDialog(
+        "移除已授权 SSH 公钥",
+        "确认移除公钥「" + (item.comment || item.fingerprint) + "」？\n移除后对应设备将无法登录，当前设备和网络不受影响。",
+        true
+      );
+    }).then(function (confirmed) {
       if (!confirmed) { return; }
       return post("/api/ssh/keys/remove", { fingerprint: item.fingerprint })
         .then(function (res) {
@@ -5546,6 +5835,8 @@
     }
     if ($("gateProfile")) {
       $("gateProfile").addEventListener("change", function () {
+        state.forceTryAckKey = "";
+        syncGateProfileHint();
         var sel = $("gateProfile").value || "auto";
         var targetData = sel === "auto" ? state.lastInspect : null;
         applyTier1ControlState(targetData);
@@ -5759,13 +6050,49 @@
     }
     if ($("btn-export-migration")) {
       $("btn-export-migration").addEventListener("click", function (e) {
+        var btn = $("btn-export-migration");
         var hasCleanStock = (state.backups || []).some(function (b) {
-          return b && b.clean_stock !== false;
+          return b && (b.clean_stock !== false || b.stock_uu_pending === true);
         });
-        var hasKeys = (state.lastKeyCount > 0) || !!(state.discovered && Array.isArray(state.discovered.ssh_keys) && state.discovered.ssh_keys.length > 0);
-        if (!hasCleanStock && !hasKeys) {
+        var d = state.discovered || {};
+        var workDirNorm = String(d.work_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        var keysDirNorm = String(d.keys_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        var uploadsPrefix = workDirNorm ? (workDirNorm + "/uploads/") : "";
+        var activeKeyRaw = ($("sshKey") && $("sshKey").value || "").trim();
+        var activeKeyNorm = activeKeyRaw.replace(/\\/g, "/");
+        var activeUploadedName = "";
+        if (uploadsPrefix && activeKeyNorm.toLowerCase().indexOf(uploadsPrefix) === 0) {
+          var rest = activeKeyNorm.slice(uploadsPrefix.length);
+          if (rest && rest.indexOf("/") === -1) {
+            activeUploadedName = rest;
+          }
+        }
+        var managedKeyCount = 0;
+        var uploadedKeyCount = 0;
+        (Array.isArray(d.ssh_keys) ? d.ssh_keys : []).forEach(function (k) {
+          var p = String(k && k.path || "").replace(/\\/g, "/").toLowerCase();
+          if (keysDirNorm && p.indexOf(keysDirNorm + "/") === 0) {
+            managedKeyCount++;
+          } else if (uploadsPrefix && p.indexOf(uploadsPrefix) === 0) {
+            uploadedKeyCount++;
+          }
+        });
+        var hasExportableKeys = managedKeyCount > 0 || !!activeUploadedName;
+        var exportHref = "/api/migration/export?active_key_file=" + encodeURIComponent(activeUploadedName || "");
+        btn.setAttribute("href", exportHref);
+        if (!hasCleanStock && !hasExportableKeys) {
           if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
-          showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
+          if (uploadedKeyCount > 0) {
+            showToast("请先在连接设置中选中已上传的 SSH 私钥，再导出迁移包", "warn");
+          } else {
+            showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
+          }
+          return;
+        }
+        if (activeKeyRaw && !activeUploadedName && managedKeyCount === 0 && !(keysDirNorm && activeKeyNorm.toLowerCase().indexOf(keysDirNorm + "/") === 0)) {
+          appendLog("提示：当前选用的外部 SSH 私钥不在工具箱数据目录中，迁移包不会自动打包外部目录私钥，换机请单独携带该私钥。");
+        } else if (!activeUploadedName && managedKeyCount === 0 && uploadedKeyCount > 0) {
+          appendLog("提示：本次迁移包仅包含配置备份；如需一并导出手动上传的 SSH 私钥，请先在连接设置中选用该私钥后再导出。");
         }
       });
     }

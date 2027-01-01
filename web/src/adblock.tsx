@@ -60,6 +60,12 @@ interface Entry {
   reason?: string
 }
 
+interface Blocked {
+  domain: string
+  count: number
+  last: string
+}
+
 function QueryResult({ entry }: { entry: Entry }) {
   const kind = classifyEntry(entry)
   const blocked = kind === 'blocked' || kind === 'blacklisted'
@@ -469,6 +475,7 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
   const [filter, setFilter] = useState('')
   const [search, query] = useState('')
   const [limit, more] = useState(100)
+  const [ranking, setRanking] = useState(false)
   const [livePoll, setLivePoll] = useState(true)
   const [interacting, setInteracting] = useState(false)
   const [confirm, ask] = useState(false)
@@ -476,7 +483,10 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
   const [pendingKey, setPendingKey] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const request = dnsLogQuery(filter, search, limit)
-  const source = useRemote<{ entries: Entry[] | null }>(request.path, livePoll && !interacting ? 5000 : 0)
+  const source = useRemote<{ entries?: Entry[] | null; domains?: Blocked[] | null }>(
+    ranking ? '/adblock/top' : request.path,
+    livePoll && !interacting ? 5000 : 0,
+  )
   const devicesSource = useRemote<{ devices: Device[] | null }>('/devices', 30000)
   const action = useAction()
 
@@ -518,7 +528,20 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
     )
   }
 
+  const ruleControl = (domain: string, list: List, listed = false) => {
+    const clean = normDomain(domain)
+    const white = list === 'whitelist'
+    const state = applied[clean] ?? (whiteSet.has(clean) ? 'whitelist' : blackSet.has(clean) ? 'blacklist' : undefined)
+    if (state === list) return <Badge tone={white ? 'green' : 'red'}>{white ? '已加白' : '已拉黑'}</Badge>
+    return !listed && (
+      <Button busy={pendingKey === `${clean}:${list}`} disabled={action.busy} onClick={() => add(domain, list)}>
+        {white ? t.whiteAdd : t.blackAdd}
+      </Button>
+    )
+  }
+
   const { entries, canLoadMore } = selectDNSLogEntries(source.data?.entries || [], deviceByMAC, request)
+  const blocked = source.data?.domains || []
 
   return (
     <Card
@@ -560,30 +583,39 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
         </div>
       }
     >
-      <div class="filters">
-        <div class="search">
-          <Search />
-          <input
-            type="search"
-            placeholder="搜索域名、设备名或客户端 IP"
-            aria-label={t.logSearch}
-            value={search}
-            onInput={(e) => {
-              query(e.currentTarget.value)
+      <div class="tabs">
+        <Selection value={String(ranking)} />
+        <button type="button" aria-pressed={!ranking} onClick={() => setRanking(false)}>查询明细</button>
+        <button type="button" aria-pressed={ranking} onClick={() => setRanking(true)}>拦截排行</button>
+      </div>
+      {ranking ? (
+        <small>自启动或上次清空日志起累计。</small>
+      ) : (
+        <div class="filters">
+          <div class="search">
+            <Search />
+            <input
+              type="search"
+              placeholder="搜索域名、设备名或客户端 IP"
+              aria-label={t.logSearch}
+              value={search}
+              onInput={(e) => {
+                query(e.currentTarget.value)
+                more(100)
+              }}
+            />
+          </div>
+          <Select
+            aria-label={t.action}
+            value={filter}
+            options={logFilters.map(([key, label]) => ({ value: key, label }))}
+            onChange={(next) => {
+              setFilter(next)
               more(100)
             }}
           />
         </div>
-        <Select
-          aria-label={t.action}
-          value={filter}
-          options={logFilters.map(([key, label]) => ({ value: key, label }))}
-          onChange={(next) => {
-            setFilter(next)
-            more(100)
-          }}
-        />
-      </div>
+      )}
       {!livePoll ? (
         <small class="amber">已暂停日志自动刷新，方便核对或加白/拉黑域名。</small>
       ) : interacting ? (
@@ -593,7 +625,7 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
       <Read source={source}>
         {() => (
           <>
-            {!entries.length && <Empty />}
+            {!entries.length && !blocked.length && <Empty />}
             <div
               class="query-list"
               onMouseEnter={() => setInteracting(true)}
@@ -605,11 +637,18 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
                 }
               }}
             >
+              {blocked.map(({ domain, count: hits, last }) => (
+                <div class="query" key={domain}>
+                  <div class="shrink">
+                    <b>{domain}</b>
+                    <small>最近拦截 {time(last)}</small>
+                  </div>
+                  <div><Badge tone="red">{count(hits)} 次</Badge></div>
+                  <div class="row">{ruleControl(domain, 'whitelist')}</div>
+                </div>
+              ))}
               {entries.map((entry, index) => {
                 const clientName = deviceByMAC.get(entry.device_mac?.toLowerCase() || '')
-                const clean = normDomain(entry.domain)
-                const manualState: List | undefined =
-                  applied[clean] ?? (whiteSet.has(clean) ? 'whitelist' : blackSet.has(clean) ? 'blacklist' : undefined)
                 return (
                   <div class="query" key={`${entry.time}_${index}`}>
                     <div class="shrink">
@@ -623,32 +662,8 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
                     </div>
                     <QueryResult entry={entry} />
                     <div class="row">
-                      {manualState === 'whitelist' ? (
-                        <Badge tone="green">已加白</Badge>
-                      ) : (
-                        entry.action !== 'whitelisted' && (
-                          <Button
-                            busy={pendingKey === `${clean}:whitelist`}
-                            disabled={action.busy}
-                            onClick={() => add(entry.domain, 'whitelist')}
-                          >
-                            {t.whiteAdd}
-                          </Button>
-                        )
-                      )}
-                      {manualState === 'blacklist' ? (
-                        <Badge tone="red">已拉黑</Badge>
-                      ) : (
-                        entry.action !== 'blacklisted' && (
-                          <Button
-                            busy={pendingKey === `${clean}:blacklist`}
-                            disabled={action.busy}
-                            onClick={() => add(entry.domain, 'blacklist')}
-                          >
-                            {t.blackAdd}
-                          </Button>
-                        )
-                      )}
+                      {ruleControl(entry.domain, 'whitelist', entry.action === 'whitelisted')}
+                      {ruleControl(entry.domain, 'blacklist', entry.action === 'blacklisted')}
                     </div>
                   </div>
                 )

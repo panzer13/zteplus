@@ -4850,3 +4850,414 @@ func TestSelfUpdateFastFailoverAndPreferDirect(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoUpdateWindowAndRollbackMatching(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+
+	// Normal 04:00–04:59 daily window.
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 30, 3, 59, 59, 0, loc), "04:00", 1, 0); ok || key != "" {
+		t.Fatalf("03:59:59 should be outside 04:00 window: key=%q ok=%v", key, ok)
+	}
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 30, 4, 0, 0, 0, loc), "04:00", 1, 0); !ok || key != "2026-12-30T04:00" {
+		t.Fatalf("04:00:00 window = (%q, %v)", key, ok)
+	}
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 30, 4, 59, 59, 0, loc), "04:00", 1, 0); !ok || key != "2026-12-30T04:00" {
+		t.Fatalf("04:59:59 window = (%q, %v)", key, ok)
+	}
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 30, 5, 0, 0, 0, loc), "04:00", 1, 0); ok || key != "" {
+		t.Fatalf("05:00:00 should be outside 04:00 window: key=%q ok=%v", key, ok)
+	}
+
+	// Midnight wrap: 23:30–00:29 uses the same window key across midnight.
+	k1, ok1 := autoUpdateWindowKey(time.Date(2026, 12, 30, 23, 45, 0, 0, loc), "23:30", 1, 0)
+	k2, ok2 := autoUpdateWindowKey(time.Date(2026, 12, 31, 0, 15, 0, 0, loc), "23:30", 1, 0)
+	if !ok1 || !ok2 || k1 != "2026-12-30T23:30" || k1 != k2 {
+		t.Fatalf("midnight wrap mismatch: (%q,%v) vs (%q,%v)", k1, ok1, k2, ok2)
+	}
+	if _, ok := autoUpdateWindowKey(time.Date(2026, 12, 31, 0, 30, 0, 0, loc), "23:30", 1, 0); ok {
+		t.Fatal("00:30 should be outside 23:30 window")
+	}
+
+	// Weekly (7 days, default Sunday = 0 or custom weekday) and legacy 3-day cadence matching.
+	// 2026-12-27 is Sunday; 2026-12-28 is Monday; 2026-12-30 is Wednesday (3).
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 27, 4, 15, 0, 0, loc), "04:00", 7, 0); !ok || key != "2026-12-27T04:00" {
+		t.Fatalf("Sunday weekly window = (%q, %v)", key, ok)
+	}
+	if _, ok := autoUpdateWindowKey(time.Date(2026, 12, 28, 4, 15, 0, 0, loc), "04:00", 7, 0); ok {
+		t.Fatal("Monday must not match weekly Sunday window")
+	}
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 30, 4, 15, 0, 0, loc), "04:00", 7, int(time.Wednesday)); !ok || key != "2026-12-30T04:00" {
+		t.Fatalf("Wednesday weekly window = (%q, %v)", key, ok)
+	}
+	if _, ok := autoUpdateWindowKey(time.Date(2026, 12, 27, 4, 15, 0, 0, loc), "04:00", 7, int(time.Wednesday)); ok {
+		t.Fatal("Sunday must not match weekly Wednesday window")
+	}
+	// Sunday 23:30 midnight wrap still matches at Monday 00:15.
+	if key, ok := autoUpdateWindowKey(time.Date(2026, 12, 28, 0, 15, 0, 0, loc), "23:30", 7, 0); !ok || key != "2026-12-27T23:30" {
+		t.Fatalf("Sunday midnight wrap weekly window = (%q, %v)", key, ok)
+	}
+	// Every-3-days matches exactly 1 out of any 3 consecutive days.
+	hits3 := 0
+	for day := 27; day <= 29; day++ {
+		if _, ok := autoUpdateWindowKey(time.Date(2026, 12, day, 4, 15, 0, 0, loc), "04:00", 3, 0); ok {
+			hits3++
+		}
+	}
+	if hits3 != 1 {
+		t.Fatalf("3-day cadence hits across 3 consecutive days = %d, want 1", hits3)
+	}
+
+	// Rollback matching blocks unconfirmed rollbacks by SHA or version, but
+	// does not block after a later confirmed upgrade.
+	rb := server.UpdateState{
+		TargetVersion:      "2.5.0",
+		TargetSHA256:       "aaaa1111",
+		LastRollbackReason: "健康检查超时",
+	}
+	if !updateVersionMatchesRollback(rb, "AAAA1111", "2.6.0") {
+		t.Fatal("expected rollback match by SHA-256")
+	}
+	if !updateVersionMatchesRollback(rb, "bbbb2222", "v2.5.0") {
+		t.Fatal("expected rollback match by normalized version")
+	}
+	if updateVersionMatchesRollback(rb, "bbbb2222", "2.5.1") {
+		t.Fatal("newer release should not match rolled-back release")
+	}
+	rb.ConfirmedAt = "2026-12-30T05:00:00Z"
+	if updateVersionMatchesRollback(rb, "aaaa1111", "2.5.0") {
+		t.Fatal("confirmed state should not act as an active rollback blocker")
+	}
+}
+
+func TestUpdateSettingsAutoUpdateCouplingAndValidation(t *testing.T) {
+	a := newFeatureApp(t, nil, nil)
+
+	st := a.UpdateStatus()
+	if st.AutoUpdate || st.AutoUpdateTime != config.DefaultAutoUpdateTime || st.AutoUpdateIntervalDays != config.DefaultAutoUpdateIntervalDays {
+		t.Fatalf("unexpected defaults: %+v", st)
+	}
+
+	// Invalid time format or cadence must be rejected without mutating config.
+	if _, err := a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		AutoUpdateTime: new("25:00"),
+	}); err == nil {
+		t.Fatal("expected error for invalid auto_update_time")
+	}
+	if _, err := a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		AutoUpdateIntervalDays: new(5),
+	}); err == nil {
+		t.Fatal("expected error for invalid auto_update_interval_days")
+	}
+
+	// Disable online updates first, then turning on auto_update re-enables online + auto_check.
+	st, err := a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		OnlineEnabled: new(false),
+	})
+	if err != nil || st.OnlineEnabled || st.AutoCheck || st.AutoUpdate {
+		t.Fatalf("disable online failed: st=%+v err=%v", st, err)
+	}
+
+	st, err = a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		AutoUpdate:             new(true),
+		AutoUpdateTime:         new("03:15"),
+		AutoUpdateIntervalDays: new(7),
+	})
+	if err != nil || !st.OnlineEnabled || !st.AutoCheck || !st.AutoUpdate || st.AutoUpdateTime != "03:15" || st.AutoUpdateIntervalDays != 7 {
+		t.Fatalf("enable auto_update failed: st=%+v err=%v", st, err)
+	}
+
+	// Turning off auto_check also turns off auto_update.
+	st, err = a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		AutoCheck: new(false),
+	})
+	if err != nil || st.AutoCheck || st.AutoUpdate {
+		t.Fatalf("disable auto_check should disable auto_update: st=%+v err=%v", st, err)
+	}
+
+	// Resetting to defaults (04:00 / daily) clears explicit config overrides.
+	st, err = a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		AutoUpdateTime:         new("04:00"),
+		AutoUpdateIntervalDays: new(1),
+	})
+	if err != nil || st.AutoUpdateTime != "04:00" || st.AutoUpdateIntervalDays != 1 ||
+		a.Store().Get().Update.AutoUpdateTime != "" || a.Store().Get().Update.AutoUpdateIntervalDays != 0 {
+		t.Fatalf("default auto_update normalize failed: st=%+v cfg=%+v err=%v", st, a.Store().Get().Update, err)
+	}
+}
+
+func TestScheduledAutoUpdateGuardsAndSuccess(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey := BuiltinReleasePublicKey
+	BuiltinReleasePublicKey = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { BuiltinReleasePublicKey = origKey })
+
+	pkg, _ := testBinaryPackage("-auto-update-9.99.0")
+	pkgSUM := util.SHA256Hex(pkg)
+
+	var (
+		mu          sync.Mutex
+		serveSigned = true
+		manifestVer = "9.99.0"
+		pkgHits     atomic.Int32
+	)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		signed := serveSigned
+		ver := manifestVer
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/manifest.json":
+			man := makeSignedTestManifest(priv, ver, srv.URL+"/zteplus.xz", pkg)
+			if !signed {
+				man.Signature = ""
+				man.ManifestSignature = ""
+			}
+			_ = json.NewEncoder(w).Encode(man)
+		case "/zteplus.xz":
+			pkgHits.Add(1)
+			_, _ = w.Write(pkg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	loc := time.FixedZone("CST", 8*3600)
+	var fakeNow atomic.Value
+	fakeNow.Store(time.Date(2026, 12, 30, 4, 15, 0, 0, loc))
+
+	newTestApp := func(t *testing.T) (*App, *atomic.Int32) {
+		t.Helper()
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateHTTPClient = srv.Client()
+			o.UpdateURLValidator = func(string) error { return nil }
+			o.Now = func() time.Time { return fakeNow.Load().(time.Time) }
+		})
+		if err := a.Store().Update(func(c *config.Config) error {
+			c.Update.ManifestURL = srv.URL + "/manifest.json"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed an existing package so backup & swap exercise the real path.
+		curPkg, _ := testBinaryPackage("-cur")
+		if err := os.MkdirAll(a.binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(a.updatePackagePath(), curPkg, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(a.updateSHAFile(), []byte(util.SHA256Hex(curPkg)+"  zteplus.xz\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var restarts atomic.Int32
+		a.SetUpdateRestartHook(func() { restarts.Add(1) })
+		return a, &restarts
+	}
+
+	// 1. Disabled by default: never touches package even inside 04:00 window.
+	aOff, restartsOff := newTestApp(t)
+	aOff.maybeRunAutoUpdate(t.Context())
+	if restartsOff.Load() != 0 || pkgHits.Load() != 0 {
+		t.Fatalf("disabled auto-update must not run: restarts=%d pkgHits=%d", restartsOff.Load(), pkgHits.Load())
+	}
+
+	// 2. Enabled but outside scheduled window: skipped.
+	aWin, restartsWin := newTestApp(t)
+	if _, err := aWin.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		AutoUpdate:     new(true),
+		AutoUpdateTime: new("03:00"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aWin.maybeRunAutoUpdate(t.Context())
+	if restartsWin.Load() != 0 || pkgHits.Load() != 0 {
+		t.Fatalf("outside window must not run: restarts=%d pkgHits=%d", restartsWin.Load(), pkgHits.Load())
+	}
+
+	// 3. Enabled inside window, but clock is suspect (SNTP unsynced): skipped.
+	aClk, restartsClk := newTestApp(t)
+	if _, err := aClk.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	aClk.clockMu.Lock()
+	aClk.clockRes.Clamped = true
+	aClk.clockRes.SNTPOK = false
+	aClk.clockMu.Unlock()
+	aClk.maybeRunAutoUpdate(t.Context())
+	if restartsClk.Load() != 0 || pkgHits.Load() != 0 {
+		t.Fatalf("suspect clock must block auto-update: restarts=%d pkgHits=%d", restartsClk.Load(), pkgHits.Load())
+	}
+
+	// 4. Unsigned release must be rejected and staging token discarded cleanly.
+	mu.Lock()
+	serveSigned = false
+	mu.Unlock()
+	aUnsig, restartsUnsig := newTestApp(t)
+	if _, err := aUnsig.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	aUnsig.maybeRunAutoUpdate(t.Context())
+	if restartsUnsig.Load() != 0 {
+		t.Fatal("unsigned package must never auto-install")
+	}
+	aUnsig.updateMu.Lock()
+	leftPending := aUnsig.updatePending
+	aUnsig.updateMu.Unlock()
+	if leftPending != nil {
+		t.Fatal("rejected unsigned preview must be discarded immediately")
+	}
+
+	// 5. Previously rolled-back release must be skipped (anti-loop protection).
+	mu.Lock()
+	serveSigned = true
+	mu.Unlock()
+	pkgHits.Store(0)
+	aRB, restartsRB := newTestApp(t)
+	if _, err := aRB.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := aRB.writeUpdateState(server.UpdateState{
+		Pending:            false,
+		TargetVersion:      "9.99.0",
+		TargetSHA256:       pkgSUM,
+		LastRollbackReason: "健康检查失败自动回退",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aRB.maybeRunAutoUpdate(t.Context())
+	if restartsRB.Load() != 0 || pkgHits.Load() != 0 {
+		t.Fatalf("rolled-back version must be skipped: restarts=%d pkgHits=%d", restartsRB.Load(), pkgHits.Load())
+	}
+
+	// 6. Valid signed newer release inside window succeeds, stages binary, and triggers restart.
+	aOK, restartsOK := newTestApp(t)
+	if _, err := aOK.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	aOK.maybeRunAutoUpdate(t.Context())
+	if restartsOK.Load() != 1 {
+		t.Fatalf("expected exactly 1 restart trigger, got %d", restartsOK.Load())
+	}
+	if !aOK.UpdatePending() {
+		t.Fatal("expected UpdatePending() == true after auto-update apply")
+	}
+	nextBin := filepath.Join(aOK.Store().Get().RuntimeDir, "bin", "zteplus.next")
+	if _, err := os.Stat(nextBin); err != nil {
+		t.Fatalf("expected staged zteplus.next binary: %v", err)
+	}
+	// Second tick in the same window must not re-run.
+	aOK.maybeRunAutoUpdate(t.Context())
+	if restartsOK.Load() != 1 {
+		t.Fatalf("expected single run per window, got %d restarts", restartsOK.Load())
+	}
+
+	// 7. Custom plugins.public_key_path must not be trusted for unattended auto-update.
+	_, altPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altKeyPath := filepath.Join(t.TempDir(), "plugin.pub")
+	if err := os.WriteFile(altKeyPath, []byte(base64.StdEncoding.EncodeToString(altPriv.Public().(ed25519.PublicKey))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aAltKey, restartsAltKey := newTestApp(t)
+	if err := aAltKey.Store().Update(func(c *config.Config) error {
+		c.Plugins.PublicKeyPath = altKeyPath
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aAltKey.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	aAltKey.maybeRunAutoUpdate(t.Context())
+	if restartsAltKey.Load() != 0 {
+		t.Fatal("custom plugins.public_key_path must not allow unattended auto-update")
+	}
+
+	// 8. Same package SHA-256 as installed package must be skipped (anti-loop).
+	aSame, restartsSame := newTestApp(t)
+	if err := os.WriteFile(aSame.updatePackagePath(), pkg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(aSame.updateSHAFile(), []byte(pkgSUM+"  zteplus.xz\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aSame.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	aSame.maybeRunAutoUpdate(t.Context())
+	if restartsSame.Load() != 0 {
+		t.Fatal("identical installed package SHA-256 must not trigger auto-update restart")
+	}
+
+	// 9. Low-flash in-place mode (no rollback backup possible) must be skipped by auto-update.
+	tightFree := &atomic.Int64{}
+	tightFree.Store(3500 << 10) // 3.5 MiB free: below dual-backup need when package is large, enters in_place
+	bigPkg, _ := testBinaryPackage(strings.Repeat("Z", 1200<<10))
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			man := makeSignedTestManifest(priv, "9.99.1", "http://"+r.Host+"/zteplus.xz", bigPkg)
+			_ = json.NewEncoder(w).Encode(man)
+		case "/zteplus.xz":
+			_, _ = w.Write(bigPkg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer bigSrv.Close()
+	aTight := newFeatureApp(t, tightFree, func(o *Options) {
+		o.UpdateHTTPClient = bigSrv.Client()
+		o.UpdateURLValidator = func(string) error { return nil }
+		o.Now = func() time.Time { return fakeNow.Load().(time.Time) }
+	})
+	if err := aTight.Store().Update(func(c *config.Config) error {
+		c.Update.ManifestURL = bigSrv.URL + "/manifest.json"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(aTight.binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(aTight.updatePackagePath(), bigPkg[:len(bigPkg)-10], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(aTight.updateSHAFile(), []byte(util.SHA256Hex(bigPkg[:len(bigPkg)-10])+"  zteplus.xz\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var tightRestarts atomic.Int32
+	aTight.SetUpdateRestartHook(func() { tightRestarts.Add(1) })
+	if _, err := aTight.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	aTight.maybeRunAutoUpdate(t.Context())
+	if tightRestarts.Load() != 0 {
+		t.Fatal("low-flash in-place mode without rollback backup must be skipped by auto-update")
+	}
+
+	// 10. Manual preview must not be clobbered, and disabling auto_update before lock acquisition aborts apply.
+	aRace, _ := newTestApp(t)
+	if _, err := aRace.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	manualPrev, err := aRace.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Version: "9.99.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aRace.previewUpdate(t.Context(), server.UpdatePreviewRequest{Action: "fetch"}, true); err == nil {
+		t.Fatal("auto-update preview must not overwrite existing manual preview")
+	}
+	if _, err := aRace.UpdateSettings(t.Context(), server.UpdateSettingsPatch{AutoUpdate: new(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aRace.applyUpdate(t.Context(), manualPrev.Confirm, true); err == nil {
+		t.Fatal("unattended apply must abort once auto_update is disabled")
+	}
+}

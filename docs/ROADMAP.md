@@ -27,6 +27,9 @@
    - **支持级别轴**：完整版（`full`）/ 轻量版（`lite_beta`）/ 仅工具箱冷备与还原（`tier1_config`）；
    - **内存档位轴**：保持现有 4 档（`compact 256M` / `standard 512M` / `pro 1G` / `ultra 2G+`）不变，**不再拆出 `standard_plus` 等细碎档位**；
    - **能力特征轴**：大闪存、纯有线（`VirtualCard=1`）、2.5G/10G、USB 外置存储、ARMv8 硬件 AES-CE 加速、不同自启方式（`plugininfo` / `qduu` / `owdpts` / `none`）等差异全部通过实时探测值与正交能力标签表达，防止组合爆炸。
+3. **控制宿主机历史脚本自愈边界，并在 `v3.0` 统一退役清账**（无遥测前提下的防膨胀纪律）：
+   - **准入门槛**：仅针对在线 OTA 无法直接替换的宿主机外部启动脚本（`/Plugin/ssh32/start.sh`、`/Plugin/apps/{zteplus,ssh32}/start.sh`、`/Plugin/apps/zteplus/init.sh`）且会造成开机断网/红灯、原厂 `/dev` 节点缺失或核心功能不可用的历史缺陷，才允许加入 `src/zteplus/internal/platform/devheal.go`；所有自愈必须幂等、未命中时零闪存写入并严守 `/Plugin ≥ 2.50 MiB` 底线。
+   - **`v3.0` 清账清单**：当前 `v2.x` 周期保留 4 项历史脚本自愈（`PatchLegacySSHDevtmpfsScript`、`PatchLegacyPluginStartWrapper`、`PatchLegacySSHStartWrapper`、`PatchLegacyInitTmpfsScript`）；待未来发布 `v3.0` 大版本时，在升级说明中声明「需先经 `v2.4.5+` 过渡升级」，随后一次性移除上述 4 项 `v2.x` 历史脚本补丁（仅保留运行时 `/dev` 节点兜底检查）。
 
 ---
 
@@ -102,7 +105,7 @@
 
 - **路由器控制面（`src/zteplus/` + `web/`）**：零第三方依赖单文件 Go 控制面 + 内嵌离线 Preact/Vite 控制台；`:1054` 全屋加密 DNS（DoT/DoH）与零指针紧凑内存 `dnsguard` 过滤（16 槽位 / 17 套预设 / `compact`–`ultra` 四档）；按设备限速/暂停、24h 流量与异常上传预警、防蹭网推送、HA 桥接、IPv6 动态放行墙、WOL、安全护盾与抓包 `netcap`；分档本机快照、便携备份（`ZTEP0`/`ZTEP1`）与 80 字节 `ZTEPSIG1` Ed25519 验签自升级（35s 只读试用 + 零拷贝 `.prev` 自动回退）。
 - **五端独立工具箱（`companion/` + `tools/`）**：覆盖 Windows (`amd64`)、macOS (`arm64`/`amd64`)、Linux (`amd64`/`arm64`)、Android (`arm64` APK) 与 iOS 16+（未签名 IPA），内嵌 3 套 MIT Dropbear 2026.94（含静态 `musl libc` ARM64/ARMv5）；提供离线冷备库、同机身份校验、`standard`/`full` 两档零残留复原与主程序失联时的网络/插件独立救援；`tools/` 保留零 pip 依赖 Python 3.10+ 离线契约与只读巡检工具。
-- **AI 运维与插件生态（`plugins/` + `skills/`）**：原生 `/api/v1/mcp` 提供 33 个路由器工具（19 标准只读［含 `router_digest` 一键体检］ + 6 标准写 + 6 默认锁定的原厂底层调优 + 2 验证原厂密码解锁的原厂网页接口工具）与 `zteplus-tool ctl` / `mcp`；完整版支持 RPKG v1.2 多插件、9 款 MIT 官方插件、双开放公共底座（`zteplus-box v2.5.0+` / `zteplus-runtime`，内置 Lua 5.1 安全沙箱与微工具集）、只读 `host_api` 权限域、原生 DNS/`REDIRECT` 钩子与社区市场按架构/空间自动分发，Lite 保留单槽运行与独立救援。
+- **AI 运维与插件生态（`plugins/` + `skills/`）**：原生 `/api/v1/mcp` 提供 33 个路由器工具（19 标准只读［含 `router_digest` 一键体检］ + 6 标准写 + 6 默认锁定的原厂底层调优 + 2 验证原厂密码解锁的原厂网页接口工具）与 `zteplus-tool ctl` / `mcp`；完整版支持 RPKG v1.2 多插件、9 款 MIT 官方插件、官方统一公共底座（`zteplus-box v2.6.0+`，内置 Lua 5.1 安全沙箱、Go 层安全反代/WebSocket/SSE、流式传输与 7 项微工具）、只读 `host_api` 权限域、原生 DNS/`REDIRECT` 钩子与社区市场按架构/空间自动分发，Lite 保留单槽运行与独立救援。
 
 ---
 

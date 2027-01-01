@@ -25,8 +25,9 @@ const (
 
 // DomainCount holds one aggregated domain counter.
 type DomainCount struct {
-	Domain string `json:"domain"`
-	Count  int64  `json:"count"`
+	Domain string    `json:"domain"`
+	Count  int64     `json:"count"`
+	Last   time.Time `json:"last,omitzero"`
 }
 
 // DeviceDNSCount holds per-MAC DNS counters without exposing queried domains.
@@ -86,6 +87,7 @@ type DNSPublicStats struct {
 type domainCounter struct {
 	count   int64
 	lastSeq uint64
+	last    time.Time
 }
 
 type deviceCounter struct {
@@ -233,11 +235,11 @@ func (a *dnsAnalytics) record(e LogEntry) {
 	}
 
 	if domain != "" {
-		bumpDomainLocked(a.queriedDom, domain, seq, analyticsMaxDomains)
+		bumpDomainLocked(a.queriedDom, domain, seq, now, analyticsMaxDomains)
 		if blocked {
-			bumpDomainLocked(a.blockedDom, domain, seq, analyticsMaxDomains)
+			bumpDomainLocked(a.blockedDom, domain, seq, now, analyticsMaxDomains)
 		} else if failed {
-			bumpDomainLocked(a.failingDom, domain, seq, analyticsMaxDomains)
+			bumpDomainLocked(a.failingDom, domain, seq, now, analyticsMaxDomains)
 		}
 	}
 
@@ -337,10 +339,11 @@ func (a *dnsAnalytics) bumpDeviceLocked(mac string, queries, blocked, failed int
 	d.lastSeq = seq
 }
 
-func bumpDomainLocked(m map[string]*domainCounter, domain string, seq uint64, maxEntries int) {
+func bumpDomainLocked(m map[string]*domainCounter, domain string, seq uint64, now time.Time, maxEntries int) {
 	if c, ok := m[domain]; ok {
 		c.count++
 		c.lastSeq = seq
+		c.last = now
 		return
 	}
 	if len(m) >= maxEntries {
@@ -356,7 +359,7 @@ func bumpDomainLocked(m map[string]*domainCounter, domain string, seq uint64, ma
 			delete(m, victimKey)
 		}
 	}
-	m[domain] = &domainCounter{count: 1, lastSeq: seq}
+	m[domain] = &domainCounter{count: 1, lastSeq: seq, last: now}
 }
 
 func evictDeviceLocked(m map[string]*deviceCounter) {
@@ -393,7 +396,7 @@ func topDomainsLocked(m map[string]*domainCounter, limit int) []DomainCount {
 	}
 	out := make([]DomainCount, 0, len(m))
 	for d, c := range m {
-		out = append(out, DomainCount{Domain: d, Count: c.count})
+		out = append(out, DomainCount{Domain: d, Count: c.count, Last: c.last})
 	}
 	slices.SortFunc(out, func(a, b DomainCount) int {
 		if a.Count != b.Count {
@@ -650,7 +653,7 @@ func (s *Server) TelemetryAnalytics() DNSAnalytics {
 				top = append(top, DomainCount{})
 			}
 			copy(top[i+1:], top[i:])
-			top[i] = DomainCount{Domain: name, Count: c.count}
+			top[i] = DomainCount{Domain: name, Count: c.count, Last: c.last}
 		}
 		out.TopFailing = top
 	}

@@ -161,8 +161,24 @@ func run() error {
 	}
 	cfg := a.Store().Get()
 	restart := make(chan struct{}, 1)
+	reboot := make(chan struct{}, 1)
+	var rebootFn func()
+	if systemRebootSupported() {
+		rebootFn = func() {
+			select {
+			case reboot <- struct{}{}:
+			default:
+			}
+		}
+	}
 	srv := server.New(a, server.Config{
-		Restart:     func() { restart <- struct{}{} },
+		Restart: func() {
+			select {
+			case restart <- struct{}{}:
+			default:
+			}
+		},
+		Reboot:      rebootFn,
 		Listen:      cfg.Listen,
 		PanelDir:    cfg.PanelDir,
 		SessionTTL:  time.Duration(cfg.Auth.SessionTTLHours) * time.Hour,
@@ -199,13 +215,19 @@ func run() error {
 	}
 	go a.ActivatePlugins(ctx, consoleProbe)
 
-	relaunch, runErr := waitDaemon(ctx, stop, restart, errCh, logger)
+	action, runErr := waitDaemonAction(ctx, stop, restart, reboot, errCh, logger)
+	if action == daemonActionRestart || action == daemonActionReboot {
+		select {
+		case <-errCh:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := a.Close(shutdownCtx); err != nil {
 		logger.Printf("shutdown: %v", err)
 	}
-	if relaunch {
+	relaunchSelf := func() error {
 		rtDir := a.Store().Get().RuntimeDir
 		exe, err := prepareRelaunch(rtDir, os.Executable, logger)
 		if err != nil {
@@ -215,13 +237,47 @@ func run() error {
 		args[0] = exe
 		return syscall.Exec(exe, args, os.Environ())
 	}
+	switch action {
+	case daemonActionRestart:
+		return relaunchSelf()
+	case daemonActionReboot:
+		if err := performSystemReboot(logger); err != nil {
+			logger.Printf("system reboot failed (%v); relaunching panel service to keep console reachable", err)
+			return relaunchSelf()
+		}
+		return nil
+	}
 	return runErr
 }
 
+type daemonAction int
+
+const (
+	daemonActionStop daemonAction = iota
+	daemonActionRestart
+	daemonActionReboot
+)
+
 func waitDaemon(ctx context.Context, stop context.CancelFunc, restart <-chan struct{}, errCh <-chan error, logger *log.Logger) (relaunch bool, runErr error) {
+	action, err := waitDaemonAction(ctx, stop, restart, nil, errCh, logger)
+	return action == daemonActionRestart, err
+}
+
+func waitDaemonAction(ctx context.Context, stop context.CancelFunc, restart, reboot <-chan struct{}, errCh <-chan error, logger *log.Logger) (action daemonAction, runErr error) {
 	select {
 	case <-restart:
-		relaunch = true
+		action = daemonActionRestart
+		if logger != nil {
+			logger.Printf("service restart requested; shutting down cleanly before relaunch")
+		}
+		if stop != nil {
+			stop()
+		}
+	case <-reboot:
+		action = daemonActionReboot
+		if logger != nil {
+			logger.Printf("system reboot requested; shutting down cleanly before reboot")
+		}
 		if stop != nil {
 			stop()
 		}
@@ -240,7 +296,7 @@ func waitDaemon(ctx context.Context, stop context.CancelFunc, restart <-chan str
 			}
 		}
 	}
-	return relaunch, runErr
+	return action, runErr
 }
 
 func probeLocalConsoleHealth(ctx context.Context, listenAddr string) error {

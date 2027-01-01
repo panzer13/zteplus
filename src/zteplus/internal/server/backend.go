@@ -51,17 +51,18 @@ type IPv6RulePatch struct {
 
 // DevicePatch is the PATCH body for one device.
 type DevicePatch struct {
-	Route         *string     `json:"route,omitempty"`
-	Alias         *string     `json:"alias,omitempty"`
-	SyncStock     bool        `json:"sync_stock,omitempty"`
-	Icon          *string     `json:"icon,omitempty"`
-	Role          *model.Role `json:"role,omitempty"`
-	AdblockBypass *bool       `json:"adblock_bypass,omitempty"`
-	Known         *bool       `json:"known,omitempty"`
-	UUCoexist     *bool       `json:"uu_coexist,omitempty"`
-	SmartHome     *bool       `json:"smart_home,omitempty"`
-	Paused        *bool       `json:"internet_paused,omitempty"`
-	PauseMinutes  int         `json:"pause_minutes,omitempty"`
+	Route            *string     `json:"route,omitempty"`
+	Alias            *string     `json:"alias,omitempty"`
+	SyncStock        bool        `json:"sync_stock,omitempty"`
+	Icon             *string     `json:"icon,omitempty"`
+	Role             *model.Role `json:"role,omitempty"`
+	AdblockBypass    *bool       `json:"adblock_bypass,omitempty"`
+	IgnoreHighUpload *bool       `json:"ignore_high_upload,omitempty"`
+	Known            *bool       `json:"known,omitempty"`
+	UUCoexist        *bool       `json:"uu_coexist,omitempty"`
+	SmartHome        *bool       `json:"smart_home,omitempty"`
+	Paused           *bool       `json:"internet_paused,omitempty"`
+	PauseMinutes     int         `json:"pause_minutes,omitempty"`
 }
 
 // StockAliasSyncResult reports the outcome of POST /api/v1/devices/sync-stock-aliases.

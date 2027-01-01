@@ -78,8 +78,8 @@ const groups: DocGroup[] = [
     entries: [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
-      { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '9 款 MIT 官方插件、双开放公共底座（zteplus-box / zteplus-runtime）与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '9 款 MIT 官方插件、官方统一公共底座（zteplus-box）与社区市场发布指南' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.7 / v2.4.6 / v2.4.5 / v2.4.4 / v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
@@ -88,8 +88,8 @@ const groups: DocGroup[] = [
     shelf: 'dev',
     entries: [
       { file: 'skills/zteplus-plugin-adapt/SKILL.md', title: 'AI 辅助封装插件', summary: '免编译 Lua 5.1 / 微工具、静态二进制与网页封装为 .rpkg 插件的完整指南' },
-      { file: 'docs/design/RPKG-V1.md', title: 'RPKG v1 / v1.1 / v1.2 契约', summary: '清单字段、双开放底座与 Lua 沙箱、设备页插槽、plugins:read、USB 外置存储与登录态契约' },
-      { file: 'docs/design/MULTICALL-PLUGIN-BOX-POC.md', title: '多调用公共组件', summary: 'zteplus-box / zteplus-runtime 实测体积与 PSS 内存对比及轻量版演进方案' },
+      { file: 'docs/design/RPKG-V1.md', title: 'RPKG v1 / v1.1 / v1.2 契约', summary: '清单字段、统一公共底座与 Lua 沙箱、设备页插槽、plugins:read、USB 外置存储与登录态契约' },
+      { file: 'docs/design/MULTICALL-PLUGIN-BOX-POC.md', title: '多调用公共组件', summary: 'zteplus-box 实测体积与 PSS 内存对比及轻量版演进方案' },
       { file: 'docs/design/PLUGIN-ECOSYSTEM.md', title: '生态与长期兼容', summary: '插件身份、签名信任、版本演进与兼容策略' },
       { file: 'docs/design/PLUGIN-DESIGN.md', title: '宿主设计', summary: '完整版多插件与 Lite 单槽隔离、重启与恢复机制' },
       { file: 'docs/design/PLUGIN-RISK-AND-UI.md', title: '权限与自定义界面', summary: '同源反代、界面 SDK、权限预览与只读 MCP 暴露' },
@@ -127,6 +127,13 @@ const groups: DocGroup[] = [
       { file: 'docs/design/PASSWORD-TOPOLOGY.md', title: '密码体系与防混淆', summary: '四套独立密码与三类令牌边界、防串填与找回指引' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.4.7.md', title: 'v2.4.7 发行说明', summary: '修复高负载测速实时网速 2:1 拍频锯齿（直读机型切换纯 direct 模式、其余机型按原厂实际刷新周期归一化）、修复短弹窗拉长与移动端弹窗底栏裁切等全控制台 UI 巡检问题，网速单位切换改用统一下拉组件' },
+      { file: 'docs/versions/v2.4.6.md', title: 'v2.4.6 发行说明', summary: '全机型硬件交换芯片测速适配（修复 BE5100、星云 MAX 等 PPPoE + FFE 下载与今日流量翻倍）、网速单位可选（默认固定 Mbps / MB/s / 自动）、按设备累计流量手动清空（#89）、WAN 统计起点说明（#88）与 Mesh 原厂离线区分' },
+      { file: 'docs/versions/v2.4.5.md', title: 'v2.4.5 发行说明', summary: '外网流量拆分物理上限钳制（#86）、IPv6 放行 30 秒自愈、ZTEPlus-Lite 0.2.5-beta 冷启动自动拉取广告订阅、512M 插件内存池与日志轮转加固及工具箱带清单冷备 ZIP / 私钥迁移' },
+      { file: 'docs/versions/v2.4.4.md', title: 'v2.4.4 发行说明', summary: '强烈推荐更新：修复开机阻塞原厂服务约 1 分钟与 APP 重启不拨号（#71）、面板重启服务/路由器、USB 插件执行缓存自动回收、今日 WAN 流量持久化、Mesh 子路由备注同步与 ZTEPlus-Lite 0.2.4-beta' },
+      { file: 'docs/versions/v2.4.3.md', title: 'v2.4.3 发行说明', summary: '按设备外网流量拆分开关、路由器面板添加到主屏幕、重映射网口原厂丝印、工具箱平滑升级停服轮询与维护锁加固及轻量版插件切换提示修复' },
+      { file: 'docs/versions/v2.4.2.md', title: 'v2.4.2 发行说明', summary: '高上传中性提示与单设备忽略、系统更新合并三档并支持自选周一至周日、社区插件第三方标识与首次安装确认、BE7200 Max 运行中换 WAN 口流量跟随与工具箱未登记机型保护' },
+      { file: 'docs/versions/v2.4.1.md', title: 'v2.4.1 发行说明', summary: '定时自动升级（每天/每 3 天/每周日与自定义时段）、DNS 日志拦截排行、OTA 快速切源与优先直连 GitHub、晴天 AX3000（SR6105）Lite Beta 初步支持、iOS 17 Safari 弹窗修复、盲插 WAN 统计修复与工具箱登录修复' },
       { file: 'docs/versions/v2.4.0.md', title: 'v2.4.0 发行说明', summary: 'Full/Lite/Web 全栈体积与内存瘦身、ZTEPlus-Lite 0.2.3-beta、多端密码防混淆与原厂密码仅保存模式、BE6800 Pro+ 4B8 同源底包冷备修复、DoH 失效重连、本地时区跨天与 6 小时流量均速修复' },
       { file: 'docs/versions/v2.3.9.md', title: 'v2.3.9 发行说明', summary: '纯内存遥测与异常快照、33 工具只读 MCP 一键体检、工具箱自动发现与接错口提示、跨主机密码隔离、NAS 防误报 PCDN 及插件只读接口扩展' },
       { file: 'docs/versions/v2.3.8.md', title: 'v2.3.8 发行说明', summary: '原厂设备备注同步、30 天分 MAC 流量账本与导出、GitLab/CNB 官方多源自动容灾、ZTEPlus-Lite 0.2.2-beta 时区与清理修复、SSH 多 IP 与诊断升级' },
@@ -677,6 +684,7 @@ export function buildDocs(search: SearchItem[], write: (path: string, html: stri
         : `<div class="crumbs"><a href="/docs/">文档中心</a>${icon('chevron-right')}<span>${escape(group)}</span>${icon('chevron-right')}<span aria-current="page">${escape(title)}</span></div>`
 
     const docFooter = `<footer class="doc-footer">
+      <p class="doc-footer-thanks">感谢每一位以任何形式参与 ZTEPlus 建设的人，无论你的名字是否出现在贡献者列表中，你都是这个开源生态的一部分。</p>
       <span>独立开源社区项目，与中兴通讯无关联。按 GPL-3.0 原样提供，请先冷备并自担风险。</span>
       <nav aria-label="文档页脚导航">
         <a href="/download/">下载工具箱</a>

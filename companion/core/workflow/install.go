@@ -589,6 +589,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		preExistingSSHDir bool
 		preExistingSSHRow bool
 		originalSwitches  map[string]string
+		preStaged         *stagedInstallArtifacts
 		pf                *installPreflightState
 	)
 	if sshErr != nil || tr == nil {
@@ -599,7 +600,8 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		// Stage local/remote ZTEPlus artifacts BEFORE opening Telnet so slow
 		// network downloads never keep an idle Telnet session open (or reboot
 		// the router unnecessarily when artifacts cannot be fetched).
-		preStaged, stageErr := stageInstallArtifacts(ctx, deps, opts, emit)
+		var stageErr error
+		preStaged, stageErr = stageInstallArtifacts(ctx, deps, opts, emit)
 		if stageErr != nil {
 			return nil, stageErr
 		}
@@ -642,18 +644,38 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		}
 	}
 	defer func() { _ = tr.Close() }()
-	release, lockErr := acquireMaintenance(ctx, tr)
-	if lockErr != nil {
-		return nil, lockErr
-	}
-	defer release()
 	if res.SSHHostKeyFingerprint == "" {
 		if hk, ok := tr.(interface{ HostKeyFingerprint() string }); ok {
 			res.SSHHostKeyFingerprint = strings.TrimSpace(hk.HostKeyFingerprint())
 		}
 	}
 
-	// Load any prior install record or SSH ownership metadata before mutating switches.
+	// Run read-only preflight + remote artifact download BEFORE acquiring
+	// /tmp/.zteplus-maintenance on the existing-SSH path so pre-download gates
+	// (firmware, NAND bad blocks, QDUU conflict, flash preview) still reject
+	// early and slow/interrupted mobile downloads never hold or strand the
+	// device lock. Once the lock is held below, all router-side ownership,
+	// config, PluginInfo and space state are re-read atomically using the
+	// already-staged bytes (zero network I/O under lock).
+	if preStaged == nil {
+		previewOpts := opts
+		previewPF, previewErr := runInstallPreflight(ctx, req, deps, &previewOpts, tr, backup.Dir, backup.ProfileID, configMode, 0, nil, emit)
+		if previewErr != nil {
+			return nil, previewErr
+		}
+		preStaged = &stagedInstallArtifacts{
+			daemon:          previewPF.daemon,
+			manifestVersion: previewPF.manifestVersion,
+		}
+		pf = previewPF
+	}
+	release, lockErr := acquireMaintenanceWithReconnect(ctx, tr, sshMaintenanceReconnect(req, tr, deps))
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
+
+	// Load any prior install record or SSH ownership metadata under the lock.
 	priorRec, _ := readRemoteInstallRecord(ctx, tr)
 	priorSSHMeta, _ := readSSHCompanionMeta(ctx, tr)
 	isBackupQDUU := false
@@ -707,23 +729,17 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	localSw := readLocalUpgradeSwitchesFallbackForIdentity(req.WorkDirOrDefault(), host, res.SSHHostKeyFingerprint, liveInstProfile, backup.Firmware)
 	originalSwitches = mergeSwitchOriginals(originalSwitches, localSw)
 
-	// 3-7) Run read-only preflight on the existing-SSH path, or re-check live
-	// /Plugin free space after ssh32 landed on the auto-SSH path.
-	if pf == nil {
-		pf, err = runInstallPreflight(ctx, req, deps, &opts, tr, backup.Dir, backup.ProfileID, configMode, 0, nil, emit)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		free, dfErr := dfBytes(ctx, tr, PluginRoot)
-		if dfErr != nil {
-			return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
-		}
-		pf.freeBefore = free
-		if free-pf.actualPeak < FlashFloorBytes {
-			return nil, fmt.Errorf("%w: 实际安装包峰值占用 %s，/Plugin 剩余 %s，安装后仅剩 %s（底线 %s）",
-				ErrFlashFloor, humanBytes(pf.actualPeak), humanBytes(free), humanBytes(free-pf.actualPeak), humanBytes(FlashFloorBytes))
-		}
+	// 3-7) Run read-only preflight atomically under the maintenance lock using
+	// the pre-staged artifacts (no remote downloads under lock). On the
+	// auto-SSH path, re-probing silently also closes any race window between
+	// setupSSH finishing and acquiring the install lock.
+	preflightEmit := emit
+	if pf != nil {
+		preflightEmit = nil
+	}
+	pf, err = runInstallPreflight(ctx, req, deps, &opts, tr, backup.Dir, backup.ProfileID, configMode, 0, preStaged, preflightEmit)
+	if err != nil {
+		return nil, err
 	}
 
 	res.Firmware = pf.firmware
@@ -781,7 +797,12 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		if installCommitted {
 			return
 		}
-		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		rollbackTimeout := 15 * time.Second
+		if tx.startedNewDaemon {
+			// Leave the original rollback budget available after stopping the candidate.
+			rollbackTimeout += mainStopTimeout
+		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 		defer cancel()
 		if rbErr := rollbackInstallTx(rbCtx, tr, deps, host, &tx); rbErr != nil {
 			retErr = errors.Join(retErr, rbErr)
@@ -842,26 +863,11 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 
 	// 8) Stop any running ZTEPlus instance before overwriting binaries so the
 	// post-install :9099 readiness check probes the newly uploaded daemon.
-	Emit(emit, StepUpload, TotalSteps, "停止旧版 ZTEPlus（如正在运行）", "", LevelInfo, 52)
+	Emit(emit, StepUpload, TotalSteps, "停止旧版 ZTEPlus（如正在运行）",
+		fmt.Sprintf("等待控制台关闭和主程序退出，最长 %.0f 秒", mainStopTimeout.Seconds()), LevelInfo, 52)
 	_, _, _, _ = tr.Run(ctx, "/bin/sh "+AppDir+"/stop.sh 2>/dev/null || true")
 	_, _, _, _ = tr.Run(ctx, stopZTEPlusProcessCmd(pf.profile))
-	stopped := false
-	for attempt := 0; attempt < 6; attempt++ {
-		if !deps.probe(ctx, host, ConsolePort, 500*time.Millisecond) {
-			stopped = true
-			break
-		}
-		if err := deps.sleep(ctx, 500*time.Millisecond); err != nil {
-			return nil, err
-		}
-	}
-	if !stopped && !deps.probe(ctx, host, ConsolePort, 500*time.Millisecond) {
-		stopped = true
-	}
-	if !stopped {
-		return nil, fmt.Errorf("workflow: 旧版 ZTEPlus 控制台（:%d）未能停止，已中止安装", ConsolePort)
-	}
-	if err := verifyMainStopped(ctx, tr); err != nil {
+	if err := waitMainStopped(ctx, tr, deps, host); err != nil {
 		return nil, err
 	}
 	tx.stoppedOldDaemon = true
@@ -1289,9 +1295,12 @@ func rollbackInstallTx(ctx context.Context, tr Transport, deps Deps, host string
 	if tx.startedNewDaemon {
 		_, _, _, _ = tr.Run(ctx, "/bin/sh "+AppDir+"/stop.sh 2>/dev/null || true")
 		_, _, _, _ = tr.Run(ctx, stopZTEPlusProcessCmd(tx.profile))
-	}
-	if tx.startedNewDaemon && (verifyMainStopped(ctx, tr) != nil || markInstalling(ctx, tr, tx.txID) != nil) {
-		return errors.New("安装回滚前未能确认主程序停止和维护标记")
+		if err := waitMainStopped(ctx, tr, deps, ""); err != nil {
+			return fmt.Errorf("安装回滚中止：%w", err)
+		}
+		if err := markInstalling(ctx, tr, tx.txID); err != nil {
+			return fmt.Errorf("安装回滚中止：%w", err)
+		}
 	}
 	rbErr := tx.qduu.rollbackWithErr(ctx, tr)
 	if tx.registeredNewPluginRow && !tx.profile.UsesQDUUAutostart() {

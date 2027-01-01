@@ -54,6 +54,8 @@ func TestVerifiedSwitchtstSHA256(t *testing.T) {
 	for _, known := range []string{
 		"4af2e149453d6759f3720e8e300c4ba50c0e0d80eabbe2a822b0744930e80a8a", // SR7420 2B4 / SR7410 7B4
 		"c6f3949098d58cd91d185b3cc43e2fd41c009c4b713eb7c8fbc44516ef1e8fd0", // SR7420 3B6 / SR7410 8B4
+		"cbd10e4f119991e3a6d0104e6af52753006919db9c593ce00b4ed5bd7b322d65", // SR7100 BE5100 4B8
+		"fabf39c2a6fd99095879224b46f449ef5c515047814ada6d4371ede90dabc0c4", // SR1010 星云 MAX 2B7
 	} {
 		if !isVerifiedSwitchtstSHA256(known) {
 			t.Fatalf("verified switchtst hash rejected: %s", known)
@@ -315,10 +317,11 @@ func TestSwitchScope(t *testing.T) {
 	cmd := newCmdFake()
 	wan := hwprofile.EthPort{Name: "eth0", Role: "wan"}
 	lan := hwprofile.EthPort{Name: "eth1", Role: "lan"}
+	now := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
 	for _, hw := range []hwprofile.Profile{
 		{BoardType: "SR7100", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}},
 		{BoardType: "SR7011", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}},
-		{BoardType: "SR7110", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}},
+		{BoardType: "E3710P", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}},
 		{BoardType: "SR7310", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}},
 		{BoardType: "SR1010", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}},
 		{BoardType: "SR7410", Ports: []hwprofile.EthPort{wan, lan}}, // implicit eth0
@@ -328,29 +331,101 @@ func TestSwitchScope(t *testing.T) {
 		{BoardType: "SR7420", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan, {Name: "eth2", Role: "wan"}}},
 	} {
 		probeCmd := newCmdFake()
+		// Without a fast source (/proc/laninfo/portspeed or verified ioctl), no
+		// board may enable subprocess polling or even fork /bin/switchtst.
 		if NewZTESwitchStats(hw, probeCmd) != nil {
 			t.Fatalf("unexpected switch mapping for %s: %+v", hw.BoardType, hw.Ports)
 		}
 		if len(probeCmd.calls) != 0 {
-			t.Fatalf("unverified or invalid board %s forked switchtst: %v", hw.BoardType, probeCmd.calls)
+			t.Fatalf("board %s without fast source forked switchtst: %v", hw.BoardType, probeCmd.calls)
 		}
 	}
-	// Verified boards (SR7410 & SR7420) must be allowlisted, yet without a
-	// native direct reader or /proc/laninfo/portspeed cache they must return nil
-	// rather than forking /bin/switchtst in 2s/5s hot loops.
-	for _, board := range []string{"SR7410", "SR7420"} {
-		if !verifiedSwitchBoards[board] {
-			t.Fatalf("expected %s in verifiedSwitchBoards", board)
-		}
+	// Any ZTE board with ExplicitWANPort + /proc/laninfo/portspeed + working
+	// /bin/switchtst -gpstatics activates capability-driven portspeed+switchtst
+	// mode (avoiding PPPoE+FFE 2x double-counting on SR7100/E3710P/SR7310/SR1010/etc).
+	portsOK := &fakeProc{files: map[string]string{
+		portSpeedPath: "eth0 rx_bps:8000 tx_bps:1600 max_rx_bps:8000 max_tx_bps:1600\neth1 rx_bps:0 tx_bps:0 max_rx_bps:0 max_tx_bps:0\n",
+	}}
+	for _, board := range []string{"SR7100", "E3710P", "SR7110", "SR7310", "SR1010", "SR7011", "SR7410", "SR7420", "SR9999"} {
 		boardCmd := fakeLinkCmd{out: map[string]string{"/bin/switchtst -gpstatics 0": switchOutput(0, 1234, 555)}}
-		if NewZTESwitchStats(hwprofile.Profile{BoardType: board, ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, boardCmd) != nil {
-			t.Fatalf("%s without native direct reader or portspeed cache must not enable subprocess polling", board)
+		hw := hwprofile.Profile{BoardType: board, ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}
+		sw := newZTESwitchStats(hw, boardCmd, nil, portsOK, nil, now)
+		if sw == nil || sw.Mode() != "portspeed+switchtst" {
+			t.Fatalf("%s expected portspeed+switchtst mode, got %+v (mode=%q)", board, sw, sw.Mode())
+		}
+		// If switchtst fails or mismatches port, fail closed cleanly to nil.
+		if bad := newZTESwitchStats(hw, fakeLinkCmd{}, nil, portsOK, nil, now); bad != nil {
+			t.Fatalf("%s with failing switchtst must return nil, got %+v", board, bad)
 		}
 	}
-	for _, unverified := range []string{"SR7100", "SR7011", "SR7110", "SR7310", "SR1010"} {
-		if verifiedSwitchBoards[unverified] {
-			t.Fatalf("unverified board %s must remain disabled", unverified)
-		}
+	// portspeed missing the WAN port (only LAN ports) must not fork switchtst.
+	portsNoWAN := &fakeProc{files: map[string]string{
+		portSpeedPath: "eth1 rx_bps:8000 tx_bps:1600\n",
+	}}
+	noWANCmd := newCmdFake()
+	if got := newZTESwitchStats(hwprofile.Profile{BoardType: "SR7100", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, noWANCmd, nil, portsNoWAN, nil, now); got != nil {
+		t.Fatalf("portspeed missing WAN port enabled switch stats: %+v", got)
+	}
+	if len(noWANCmd.calls) != 0 {
+		t.Fatalf("portspeed missing WAN port forked switchtst: %v", noWANCmd.calls)
+	}
+	// Verified direct ioctl activates with zero subprocess forks, and degrades to
+	// portspeed+switchtst if direct ioctl fails at startup.
+	directOK := func(byte) (netCounters, bool) { return netCounters{Rx: 1000, Tx: 500}, true }
+	directFail := func(byte) (netCounters, bool) { return netCounters{}, false }
+	directCmd := newCmdFake()
+	if sw := newZTESwitchStats(hwprofile.Profile{BoardType: "SR7100", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, directCmd, directOK, portsOK, nil, now); sw == nil || sw.Mode() != "direct" || sw.cache != nil || len(directCmd.calls) != 0 {
+		t.Fatalf("direct mode failed: sw=%+v mode=%q cache=%v calls=%v", sw, sw.Mode(), sw.cache, directCmd.calls)
+	}
+	degradeCmd := fakeLinkCmd{out: map[string]string{"/bin/switchtst -gpstatics 0": switchOutput(0, 1234, 555)}}
+	if sw := newZTESwitchStats(hwprofile.Profile{BoardType: "SR1010", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, degradeCmd, directFail, portsOK, nil, now); sw == nil || sw.Mode() != "portspeed+switchtst" {
+		t.Fatalf("direct failure did not degrade to portspeed+switchtst: sw=%+v mode=%q", sw, sw.Mode())
+	}
+	// Direct failure when portspeed lacks WAN must not fall back to subprocess hot polling.
+	if sw := newZTESwitchStats(hwprofile.Profile{BoardType: "SR1010", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, degradeCmd, directFail, portsNoWAN, nil, now); sw != nil {
+		t.Fatalf("direct failure without WAN portspeed enabled subprocess polling: %+v", sw)
+	}
+	// End-to-end check: SR7100/E3710P/SR1010 with 2x double-counted ppp0 uses
+	// physical portspeed+switchtst counters (1.0x real speed and daily total).
+	e2eNow := now
+	e2eProc := &fakeProc{files: map[string]string{
+		"/proc/net/dev": netdevLine(20_000_000, 1_000_000),
+		portSpeedPath:   "eth0 rx_bps:0 tx_bps:0\neth1 rx_bps:0 tx_bps:0\n",
+	}}
+	e2eCmd := fakeLinkCmd{out: map[string]string{"/bin/switchtst -gpstatics 0": switchOutput(0, 10_000_000, 1_000_000)}}
+	e2eSw := newZTESwitchStats(hwprofile.Profile{BoardType: "E3710P", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, e2eCmd, nil, e2eProc, nil, e2eNow)
+	if e2eSw == nil {
+		t.Fatal("E3710P switch stats not enabled")
+	}
+	e2eMon := NewMonitor(e2eProc, "", func() time.Time { return e2eNow }, nil)
+	e2eMon.Switch = e2eSw
+	e2eMon.Tick()
+	// Simulate 2s download of 100 MB real (50 MB/s = 400 Mbps) while ppp0 double-counts 200 MB (800 Mbps).
+	e2eNow = e2eNow.Add(time.Second)
+	e2eProc.set(portSpeedPath, "eth0 rx_bps:400000000 tx_bps:8000000\neth1 rx_bps:0 tx_bps:0\n")
+	e2eSw.cache.poll(e2eProc, e2eNow)
+	e2eNow = e2eNow.Add(time.Second)
+	e2eProc.set(portSpeedPath, "eth0 rx_bps:400000008 tx_bps:8000008\neth1 rx_bps:0 tx_bps:0\n")
+	e2eProc.set("/proc/net/dev", netdevLine(220_000_000, 3_000_000))
+	e2eSw.cache.poll(e2eProc, e2eNow)
+	got := e2eMon.Tick()
+	if got.RxBps != 400_000_004 || got.TxBps != 8_000_004 {
+		t.Fatalf("E3710P live speed leaked 2x ppp0: got rx=%d tx=%d", got.RxBps, got.TxBps)
+	}
+	if w := e2eMon.WAN(); w.Iface != "ppp0" || w.DailyRxBytes != 50_000_001 {
+		t.Fatalf("E3710P WAN status unexpected: %+v", w)
+	}
+	if src := e2eMon.WANCounterSource(); src != "switch:eth0" {
+		t.Fatalf("WANCounterSource = %q, want switch:eth0", src)
+	}
+	// Flush settles pending cache before shutdown save, but must preserve the
+	// recorded counter source matching lastStatus.RxBytesTotal/TxBytesTotal.
+	e2eMon.Flush()
+	if e2eMon.cache.port.name != "" {
+		t.Fatalf("expected Flush() to clear pending cache, got %+v", e2eMon.cache)
+	}
+	if src := e2eMon.WANCounterSource(); src != "switch:eth0" {
+		t.Fatalf("WANCounterSource after Flush = %q, want switch:eth0", src)
 	}
 	sw := testSwitch(cmd)
 	for _, tc := range []struct {

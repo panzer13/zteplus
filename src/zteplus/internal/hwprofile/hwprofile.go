@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"zteplus/internal/util"
 )
@@ -115,8 +116,12 @@ func LimitsForTier(t Tier) TierLimits {
 type EthPort struct {
 	Name         string `json:"name"`
 	MaxSpeedMbps int    `json:"max_speed_mbps"`
-	Role         string `json:"role"` // "wan" | "lan"
+	Role         string `json:"role"` // "wan" | "lan" | "unknown"
 	LinkUp       bool   `json:"link_up"`
+	// PortSummary is the stock chassis silkscreen name of this socket from
+	// DevInfo.DeviceSummary (e.g. "E-2.5-LAN1", "W-2.5-WAN"). Empty when the
+	// firmware does not expose DeviceSummary or the order cannot be mapped.
+	PortSummary string `json:"port_summary,omitempty"`
 }
 
 // RadioSummary describes one active Wi-Fi AP/MLO radio for system info display.
@@ -161,6 +166,10 @@ type Profile struct {
 
 	// An inferred eth0 role is useful for display, never for hardware accounting.
 	ExplicitWANPort bool `json:"-"`
+	factoryWAN      string
+	// DeclaredWAN is the factory wan_lport port name captured before any
+	// runtime WAN remapping; it maps DevInfo.DeviceSummary WAN silkscreen.
+	DeclaredWAN string `json:"-"`
 }
 
 // EffectiveCoreMemoryMB resolves the effective service cgroup memory cap.
@@ -401,6 +410,8 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 	if len(p.Ports) == 0 {
 		p.Ports = probeSysfsPorts(fs)
 	}
+	p.DeclaredWAN = WANPortName(p.Ports)
+	LoadPortSilk(ctx, cmd, p.Ports, p.DeclaredWAN)
 
 	// 6. Wi-Fi vendor, MLO, and ARMv8 AES-CE crypto detection.
 	p.WiFiVendor = detectWiFiVendor(fs)
@@ -429,7 +440,7 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 	return p
 }
 
-// RefreshDynamic updates mutable runtime indicators (Ethernet link carrier and
+// RefreshDynamic updates mutable runtime indicators (Ethernet roles, carrier and
 // attached USB devices / Samba state) in place without re-reading static info.
 func RefreshDynamic(ctx context.Context, p *Profile, fs FSReader, cmd CmdRunner) {
 	if p == nil {
@@ -437,6 +448,9 @@ func RefreshDynamic(ctx context.Context, p *Profile, fs FSReader, cmd CmdRunner)
 	}
 	if fs == nil {
 		fs = OSReader{}
+	}
+	if p.UsesBridgePorts() {
+		p.refreshBridgePorts(fs)
 	}
 	for i := range p.Ports {
 		dir := filepath.Join("/sys/class/net", p.Ports[i].Name)
@@ -651,6 +665,213 @@ func parseEthernetMac(b []byte) ([]EthPort, bool) {
 		}
 	}
 	return ports, found && explicit && declarations == 1 && sc.Err() == nil
+}
+
+// ParseDeviceSummaryPorts extracts the stock chassis silkscreen port list from
+// a `sendcmd 1 DB p DevInfo` row's DeviceSummary field, e.g.
+// "E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN". Tokens are returned
+// verbatim in firmware order; empty means the field is absent or malformed.
+func ParseDeviceSummaryPorts(raw []byte) []string {
+	text := string(raw)
+	const marker = `name="DeviceSummary"`
+	idx := strings.Index(text, marker)
+	if idx < 0 {
+		return nil
+	}
+	// Isolate the enclosing <DM ...> tag so val="..." works whether it appears
+	// before or after name="DeviceSummary".
+	tagStart := strings.LastIndexByte(text[:idx], '<')
+	if tagStart < 0 {
+		tagStart = idx
+	}
+	tagEnd := strings.IndexByte(text[idx:], '>')
+	var tag string
+	if tagEnd >= 0 {
+		tag = text[tagStart : idx+tagEnd]
+	} else {
+		tag = text[tagStart:]
+	}
+	_, after, ok := strings.Cut(tag, `val="`)
+	if !ok {
+		return nil
+	}
+	val, _, ok := strings.Cut(after, `"`)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for tok := range strings.SplitSeq(val, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+type portSilkToken struct {
+	raw   string
+	speed string // Gbps token as printed: "1", "2.5", "10"
+	kind  string // "LAN" or "WAN"
+	index int    // 1-based LAN number, 0 for WAN
+}
+
+func parsePortSilkToken(tok string) (portSilkToken, bool) {
+	parts := strings.Split(tok, "-")
+	if len(parts) != 3 {
+		return portSilkToken{}, false
+	}
+	kind := strings.ToUpper(strings.TrimSpace(parts[2]))
+	out := portSilkToken{raw: tok, speed: strings.TrimSpace(parts[1])}
+	if kind == "WAN" {
+		out.kind = "WAN"
+		return out, true
+	}
+	if !strings.HasPrefix(kind, "LAN") {
+		return portSilkToken{}, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(kind, "LAN"))
+	if err != nil || n < 1 {
+		return portSilkToken{}, false
+	}
+	out.kind = "LAN"
+	out.index = n
+	return out, true
+}
+
+func silkSpeedMbps(token string) int {
+	f, err := strconv.ParseFloat(strings.TrimSuffix(token, "G"), 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	if f < 10 {
+		return int(f*1000 + 0.5)
+	}
+	return int(f * 1000)
+}
+
+// ApplyPortSilk maps DevInfo.DeviceSummary silkscreen tokens onto ports.
+// Mapping is deterministic and fail-closed: the single WAN token maps to
+// wanPort (the firmware-declared wan_lport); remaining LAN tokens sorted by
+// LAN number map to the remaining ports sorted by eth index; every pair must
+// agree on rated speed. Any mismatch leaves PortSummary empty (no guessing).
+func ApplyPortSilk(ports []EthPort, raw []byte, wanPort string) bool {
+	if len(ports) == 0 {
+		return false
+	}
+	tokens := ParseDeviceSummaryPorts(raw)
+	if len(tokens) == 0 {
+		return false
+	}
+	var wanTok *portSilkToken
+	var lans []portSilkToken
+	for _, t := range tokens {
+		tok, ok := parsePortSilkToken(t)
+		if !ok {
+			return false
+		}
+		if tok.kind == "WAN" {
+			if wanTok != nil {
+				return false // more than one WAN socket: unclear layout
+			}
+			wanTok = &tok
+			continue
+		}
+		lans = append(lans, tok)
+	}
+	if wanTok == nil || len(lans) == 0 {
+		return false
+	}
+	sort.Slice(lans, func(i, j int) bool { return lans[i].index < lans[j].index })
+	for i := 1; i < len(lans); i++ {
+		if lans[i].index == lans[i-1].index {
+			return false
+		}
+	}
+	wanPort = strings.TrimSpace(wanPort)
+	if wanPort == "" {
+		wanPort = WANPortName(ports)
+	}
+	if wanPort == "" {
+		return false
+	}
+	wanIdx := -1
+	for i, p := range ports {
+		if p.Name == wanPort {
+			wanIdx = i
+			break
+		}
+	}
+	if wanIdx < 0 {
+		return false
+	}
+	rest := make([]int, 0, len(ports)-1)
+	for i, p := range ports {
+		if i != wanIdx && isEthPortName(p.Name) {
+			rest = append(rest, i)
+		}
+	}
+	if len(rest) != len(lans) {
+		return false
+	}
+	sort.Slice(rest, func(i, j int) bool {
+		ni, ei := strconv.Atoi(strings.TrimPrefix(ports[rest[i]].Name, "eth"))
+		nj, ej := strconv.Atoi(strings.TrimPrefix(ports[rest[j]].Name, "eth"))
+		if ei == nil && ej == nil && ni != nj {
+			return ni < nj
+		}
+		return ports[rest[i]].Name < ports[rest[j]].Name
+	})
+	type pair struct {
+		idx  int
+		silk string
+	}
+	assign := make([]pair, 0, len(ports))
+	if wp := ports[wanIdx]; wp.MaxSpeedMbps > 0 && silkSpeedMbps(wanTok.speed) > 0 && wp.MaxSpeedMbps != silkSpeedMbps(wanTok.speed) {
+		return false
+	}
+	assign = append(assign, pair{wanIdx, wanTok.raw})
+	for k, li := range rest {
+		p, t := ports[li], lans[k]
+		if p.MaxSpeedMbps > 0 && silkSpeedMbps(t.speed) > 0 && p.MaxSpeedMbps != silkSpeedMbps(t.speed) {
+			return false
+		}
+		assign = append(assign, pair{li, t.raw})
+	}
+	for _, a := range assign {
+		ports[a.idx].PortSummary = a.silk
+	}
+	return true
+}
+
+// LoadPortSilk queries DevInfo once with a bounded timeout and attaches
+// DeviceSummary silkscreen names to ports. Read-only and safe on models
+// without the field.
+func LoadPortSilk(ctx context.Context, cmd CmdRunner, ports []EthPort, wanPort string) bool {
+	if cmd == nil || len(ports) == 0 {
+		return false
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, _, err := cmd.Run(runCtx, "sendcmd", "1", "DB", "p", "DevInfo")
+	if err != nil {
+		return false
+	}
+	return ApplyPortSilk(ports, out, wanPort)
+}
+
+// PortSilkMap returns ethN -> silkscreen name for ports that carry one.
+func PortSilkMap(ports []EthPort) map[string]string {
+	var out map[string]string
+	for _, p := range ports {
+		if p.PortSummary != "" {
+			if out == nil {
+				out = make(map[string]string, len(ports))
+			}
+			out[p.Name] = p.PortSummary
+		}
+	}
+	return out
 }
 
 func parsePortSpeedMbps(raw string) int {

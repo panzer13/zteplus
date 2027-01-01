@@ -23,7 +23,14 @@ var errPackageBusy = rpkghost.ErrBusy
 
 // TryPackageWork reserves package upload/extraction concurrency without holding pluginHost.mu.
 func (a *App) TryPackageWork() (func(), bool) {
+	if a.powerStopping.Load() {
+		return nil, false
+	}
 	if !a.packageWork.TryLock() {
+		return nil, false
+	}
+	if a.powerStopping.Load() {
+		a.packageWork.Unlock()
 		return nil, false
 	}
 	return a.packageWork.Unlock, true
@@ -210,9 +217,11 @@ func (a *App) signedHostOptions() rpkghost.Options {
 	case hwprofile.TierCompact:
 		maxExecCache = 16 << 20
 	case hwprofile.TierStandard:
-		maxExecCache = 32 << 20
-	default:
 		maxExecCache = 48 << 20
+	case hwprofile.TierUltra:
+		maxExecCache = 96 << 20
+	default:
+		maxExecCache = 72 << 20
 	}
 	return rpkghost.Options{
 		Root:                filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
@@ -292,7 +301,16 @@ func (a *App) signedHostOptions() rpkghost.Options {
 				lanIP = a.pluginIP.String()
 			}
 			usbMnt, usbID, _ := a.activeUSBVolume()
-			return map[string]any{
+			ports := hw.Ports
+			if ports == nil {
+				ports = []hwprofile.EthPort{}
+			}
+			radios := hw.Radios
+			if radios == nil {
+				radios = []hwprofile.RadioSummary{}
+			}
+			snap := map[string]any{
+				"model":         cur.ModelName,
 				"lan_ip":        lanIP,
 				"lan_bridge":    cur.Dataplane.BrIface,
 				"lan_cidr":      cur.Dataplane.LanCIDR,
@@ -300,11 +318,17 @@ func (a *App) signedHostOptions() rpkghost.Options {
 				"dns_port":      cur.DNS.EffectiveRealDNSPort(),
 				"host_vendor":   a.hostVendor(),
 				"hw_tier":       hw.Tier,
+				"ports":         ports,
+				"radios":        radios,
 				"usb_present":   hw.USB.Present,
 				"usb_connected": hw.USB.ConnectedDevices,
 				"usb_bound":     usbID != "",
 				"usb_mount":     usbMnt,
 			}
+			if topo := a.meshTopology(cur); topo != nil {
+				snap["mesh"] = topo
+			}
+			return snap
 		},
 		Free:    a.freeFunc,
 		Guard:   a.pluginMutationError,

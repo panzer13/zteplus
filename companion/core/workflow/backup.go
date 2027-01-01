@@ -16,6 +16,15 @@ import (
 	"zteplus-companion/core/ztecfg"
 )
 
+// UnregisteredDeviceError signals that auto-detection observed an explicit
+// model/board identifier that is not registered in DefaultProfiles().
+type UnregisteredDeviceError struct {
+	Model string
+	Msg   string
+}
+
+func (e *UnregisteredDeviceError) Error() string { return e.Msg }
+
 // BackupResult describes a written cold backup.
 type BackupResult struct {
 	// Dir is the backup directory (<workDir>/backups/<timestamp>-stock or -snapshot).
@@ -74,10 +83,11 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 	Emit(emit, StepBackup, TotalSteps, "登录成功", "", LevelInfo, 20)
 
 	webFirmware, serial := "", ""
-	webProfileID := ""
+	webModel, webProfileID := "", ""
 	profileMatchedByWeb := false
 	if info, infoErr := web.DeviceInfo(ctx); infoErr == nil {
 		serial = info.Serial
+		webModel = strings.TrimSpace(info.Model)
 		webFirmware = strings.TrimSpace(info.Firmware)
 		if matched, ok := ztecfg.ProfileByBoardOrModel(info.Model, ""); ok {
 			webProfileID = matched.ID
@@ -86,6 +96,11 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 				profileMatchedByWeb = true
 			} else if !strings.EqualFold(matched.ID, profile.ID) {
 				return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器原厂页面报告机型为 %s（档案 %s），已中止备份", profile.ID, info.Model, matched.ID)
+			}
+		} else if autoProfile && ztecfg.HasExplicitBoardCode(webModel) {
+			return nil, &UnregisteredDeviceError{
+				Model: webModel,
+				Msg:   fmt.Sprintf("workflow: 路由器原厂页面报告未登记机型 %q，自动识别已中止备份；如确认同平台并愿自担风险尝试，请手动选择固定机型档案", webModel),
 			}
 		}
 	}
@@ -119,6 +134,16 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		} else {
 			if xmlHint.matched {
 				profile = xmlHint.profile
+			} else if xmlHint.unregistered != "" {
+				return nil, &UnregisteredDeviceError{
+					Model: xmlHint.unregistered,
+					Msg:   fmt.Sprintf("workflow: config.bin DevInfo 报告未登记机型 %q，自动识别已中止备份；如确认同平台并愿自担风险尝试，请手动选择固定机型档案", xmlHint.unregistered),
+				}
+			} else if webModel != "" && ztecfg.HasModelIdentifier(webModel) {
+				return nil, &UnregisteredDeviceError{
+					Model: webModel,
+					Msg:   fmt.Sprintf("workflow: 路由器原厂页面报告未登记机型 %q，自动识别已中止备份；如确认同平台并愿自担风险尝试，请手动选择固定机型档案", webModel),
+				}
 			} else if matched, ok, _ := ResolveContainerProfile("", container); ok {
 				profile = matched
 			}
@@ -209,9 +234,16 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 	cleanCopy := cleanStock
 	notes := []string{"纯净原厂配置备份（未含插件且 Telnet 关闭）", "config.bin 已通过解码与往返校验"}
 	if !cleanStock {
-		notes = []string{
-			"当前配置快照（检测到已安装插件或已开 Telnet，仅作当前状态留底；多设备同时连入互不影响）",
-			"config.bin 已通过解码与往返校验",
+		if IsStockUUPendingOnlyFlags(configFlags) {
+			notes = []string{
+				"原厂 UU 状态待核实（检测到 QdUUplugindEnable=1，与原厂网易 UU 共用字段；如为装前原厂冷备可在恢复时核验使用）",
+				"config.bin 已通过解码与往返校验",
+			}
+		} else {
+			notes = []string{
+				"当前配置快照（检测到已安装插件或已开 Telnet，仅作当前状态留底；多设备同时连入互不影响）",
+				"config.bin 已通过解码与往返校验",
+			}
 		}
 	}
 	manifest := Manifest{

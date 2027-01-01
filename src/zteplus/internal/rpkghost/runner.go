@@ -63,19 +63,72 @@ func (l *logRing) Reset() {
 	l.mu.Unlock()
 }
 
+// hostPluginMemoryCeilingMB returns the safe total/single-plugin cgroup memory
+// ceiling for the router's hardware RAM tier so third-party plugins declaring
+// large memory_mb (up to 512 MiB) can never starve stock router daemons into a
+// global OOM freeze/red-light on 256M/512M routers.
+func hostPluginMemoryCeilingMB(hwTier string, hostRAMMB int) int {
+	if hostRAMMB > 0 {
+		switch {
+		case hostRAMMB <= 320:
+			return 64
+		case hostRAMMB < 768:
+			return 160
+		case hostRAMMB < 1536:
+			return 384
+		default:
+			return 512
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(hwTier)) {
+	case "compact":
+		return 64
+	case "pro":
+		return 384
+	case "ultra":
+		return 512
+	default:
+		return 160
+	}
+}
+
+func clampPluginMemoryMB(declaredMB, poolCeilingMB int) int {
+	eff := declaredMB
+	if eff <= 0 {
+		eff = 32
+	}
+	if poolCeilingMB > 0 && eff > poolCeilingMB {
+		eff = poolCeilingMB
+	}
+	return eff
+}
+
 // applyCgroupLimit enforces a best-effort hardened cgroup v1 memory limit via
-// internal/core. On non-Linux hosts or kernels without a mounted cgroup v1
-// memory controller, it returns (nil, false) without creating files.
-func applyCgroupLimit(pluginID string, pid, memoryMB int, disabled bool) (*core.Cgroup, bool) {
-	if disabled || memoryMB <= 0 || pid <= 0 {
+// internal/core. It caps both the shared parent pool (zteplus-plugins) and the
+// individual plugin group within poolCeilingMB so runaway or multiple plugins
+// cannot trigger global OOM against stock router services.
+// On non-Linux hosts or kernels without a mounted cgroup v1 memory controller,
+// it returns (nil, false) without creating files.
+func applyCgroupLimit(pluginID string, pid, memoryMB, poolCeilingMB int, disabled bool) (*core.Cgroup, bool) {
+	if disabled || pid <= 0 {
+		return nil, false
+	}
+	effMB := clampPluginMemoryMB(memoryMB, poolCeilingMB)
+	if effMB <= 0 {
 		return nil, false
 	}
 	mnt := core.MemoryCgroupMount()
 	if mnt == "" {
 		return nil, false
 	}
+	if poolCeilingMB > 0 {
+		parent := core.NewCgroup(filepath.Join(mnt, "zteplus-plugins"))
+		if err := parent.Create(poolCeilingMB); err == nil {
+			_ = parent.EnableHierarchy()
+		}
+	}
 	cg := core.NewCgroup(filepath.Join(mnt, "zteplus-plugins", pluginID))
-	if err := cg.Create(memoryMB); err != nil {
+	if err := cg.Create(effMB); err != nil {
 		_ = cg.Remove()
 		return nil, false
 	}
@@ -397,10 +450,10 @@ func buildPluginEnv(m rpkg.Manifest, vars map[string]string) []string {
 }
 
 func startProcess(m rpkg.Manifest, vars map[string]string, logs *logRing, disableCgroup bool) (*runningProc, error) {
-	return startProcessEntry(m, "", vars, logs, disableCgroup)
+	return startProcessEntry(m, "", vars, logs, 0, disableCgroup)
 }
 
-func startProcessEntry(m rpkg.Manifest, entryPath string, vars map[string]string, logs *logRing, disableCgroup bool) (*runningProc, error) {
+func startProcessEntry(m rpkg.Manifest, entryPath string, vars map[string]string, logs *logRing, poolCeilingMB int, disableCgroup bool) (*runningProc, error) {
 	if entryPath == "" {
 		entryPath = filepath.Join(vars["RPKG_PKG_DIR"], filepath.FromSlash(m.Entry))
 	}
@@ -437,7 +490,7 @@ func startProcessEntry(m rpkg.Manifest, entryPath string, vars map[string]string
 	if pinCPU {
 		_ = core.PinCPU(pid, targetCPU)
 	}
-	cg, cgOK := applyCgroupLimit(m.ID, pid, m.MemoryMB, disableCgroup)
+	cg, cgOK := applyCgroupLimit(m.ID, pid, m.MemoryMB, poolCeilingMB, disableCgroup)
 	rp := &runningProc{
 		cmd:      cmd,
 		pid:      pid,

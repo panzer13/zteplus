@@ -109,6 +109,11 @@ func TestRescueStopVerificationAndUnknownScope(t *testing.T) {
 						return "E1630", 0
 					}
 					return "SR7100", 0
+				case strings.Contains(cmd, "sendcmd 1 DB p DevInfo"):
+					if lite {
+						return `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXHN E2631"/></Row></Tbl>`, 0
+					}
+					return "", 1
 				case strings.Contains(cmd, "mkdir /tmp/.zteplus-maintenance"):
 					locked = true
 				case strings.Contains(cmd, "rmdir /tmp/.zteplus-maintenance"):

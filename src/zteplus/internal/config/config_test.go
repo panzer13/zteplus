@@ -391,3 +391,117 @@ func TestCustomWAN2RequiresRunnableDomestic(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoUpdateConfigDefaultsValidateAndClone(t *testing.T) {
+	c := Default()
+	if c.Update.AutoUpdateOrDefault() {
+		t.Fatal("auto_update must default to disabled (strictly opt-in)")
+	}
+	if got := c.Update.EffectiveAutoUpdateTime(); got != DefaultAutoUpdateTime {
+		t.Fatalf("default auto_update_time = %q, want %q", got, DefaultAutoUpdateTime)
+	}
+	if got := c.Update.EffectiveAutoUpdateIntervalDays(); got != DefaultAutoUpdateIntervalDays {
+		t.Fatalf("default auto_update_interval_days = %d, want %d", got, DefaultAutoUpdateIntervalDays)
+	}
+	for _, validDays := range []int{0, 1, 3, 7} {
+		b := Default()
+		b.Update.AutoUpdateIntervalDays = validDays
+		if err := b.Validate(); err != nil {
+			t.Fatalf("auto_update_interval_days=%d rejected: %v", validDays, err)
+		}
+	}
+	for _, badDays := range []int{-1, 2, 5, 14} {
+		b := Default()
+		b.Update.AutoUpdateIntervalDays = badDays
+		if err := b.Validate(); err == nil {
+			t.Fatalf("auto_update_interval_days=%d accepted", badDays)
+		}
+	}
+
+	// Valid HH:MM values normalize and pass validation.
+	for _, tc := range []struct {
+		raw          string
+		wantH, wantM int
+		wantNorm     string
+	}{
+		{"", 4, 0, "04:00"},
+		{"00:00", 0, 0, "00:00"},
+		{" 03:30 ", 3, 30, "03:30"},
+		{"23:59", 23, 59, "23:59"},
+	} {
+		h, m, norm, err := ParseAutoUpdateTime(tc.raw)
+		if err != nil || h != tc.wantH || m != tc.wantM || norm != tc.wantNorm {
+			t.Fatalf("ParseAutoUpdateTime(%q) = (%d,%d,%q,%v)", tc.raw, h, m, norm, err)
+		}
+	}
+
+	// Invalid HH:MM values are rejected both by parser and Config.Validate.
+	for _, bad := range []string{"4:00", "24:00", "04:60", "ab:cd", "04:00:00", "-1:00"} {
+		if _, _, _, err := ParseAutoUpdateTime(bad); err == nil {
+			t.Fatalf("ParseAutoUpdateTime(%q) unexpectedly accepted", bad)
+		}
+		b := Default()
+		b.Update.AutoUpdateTime = bad
+		if err := b.Validate(); err == nil {
+			t.Fatalf("Config.Validate accepted invalid auto_update_time %q", bad)
+		}
+	}
+
+	// AutoUpdateOrDefault stays false when online_enabled or auto_check is disabled.
+	c.Update.AutoUpdate = new(true)
+	if !c.Update.AutoUpdateOrDefault() {
+		t.Fatal("expected AutoUpdateOrDefault=true when online and auto_check default enabled")
+	}
+	c.Update.AutoCheck = new(false)
+	if c.Update.AutoUpdateOrDefault() {
+		t.Fatal("expected AutoUpdateOrDefault=false when auto_check=false")
+	}
+	c.Update.AutoCheck = nil
+	c.Update.OnlineEnabled = new(false)
+	if c.Update.AutoUpdateOrDefault() {
+		t.Fatal("expected AutoUpdateOrDefault=false when online_enabled=false")
+	}
+
+	// Clone isolates Update.AutoUpdate pointer.
+	c.Update.OnlineEnabled = nil
+	c.Update.AutoUpdate = new(true)
+	c.Update.AutoUpdateTime = "02:30"
+	clone := c.Clone()
+	*clone.Update.AutoUpdate = false
+	if !c.Update.AutoUpdateOrDefault() {
+		t.Fatal("cloning Update.AutoUpdate mutated original")
+	}
+}
+
+func TestTrafficWANBreakdownConfigDefaultsOffAndRoundTrips(t *testing.T) {
+	c := Default()
+	if c.Traffic.WANBreakdown {
+		t.Fatal("traffic.wan_breakdown must default to false")
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("defaults with traffic section invalid: %v", err)
+	}
+	c.Traffic.WANBreakdown = true
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"traffic":{"wan_breakdown":true}`) {
+		t.Fatalf("wan_breakdown not serialized: %s", data)
+	}
+	var back Config
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.Traffic.WANBreakdown {
+		t.Fatal("wan_breakdown lost after JSON round-trip")
+	}
+	c.Traffic.WANBreakdown = false
+	data, err = json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "wan_breakdown") {
+		t.Fatalf("disabled wan_breakdown should be omitted: %s", data)
+	}
+}

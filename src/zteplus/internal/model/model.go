@@ -113,52 +113,53 @@ func (r Role) Label() string {
 
 // Device is one LAN client as seen by device-policy.
 type Device struct {
-	AccessV4       string    `json:"access_ipv4,omitempty"`
-	AccessV6       string    `json:"access_ipv6,omitempty"`
-	Route          string    `json:"route,omitempty"`
-	RouteSlot      int       `json:"route_slot,omitempty"`
-	MAC            string    `json:"mac"`
-	IP             string    `json:"ip,omitempty"`
-	Hostname       string    `json:"hostname,omitempty"`
-	Alias          string    `json:"alias,omitempty"`
-	StockAlias     string    `json:"stock_alias,omitempty"`
-	StockSyncOK    *bool     `json:"stock_sync_ok,omitempty"`
-	StockSyncError string    `json:"stock_sync_error,omitempty"`
-	Icon           string    `json:"icon,omitempty"`
-	Role           Role      `json:"role"`
-	AdblockBypass  bool      `json:"adblock_bypass"`
-	Known          bool      `json:"known"`
-	Online         bool      `json:"online"`
-	LastSeen       time.Time `json:"last_seen"`
-	Vendor         string    `json:"vendor,omitempty"`
-	Interface      string    `json:"interface,omitempty"`
-	ConnectionType string    `json:"connection_type,omitempty"`
-	PortLabel      string    `json:"port_label,omitempty"`
-	WiFiBand       string    `json:"wifi_band,omitempty"`
-	MeshParent     string    `json:"mesh_parent,omitempty"`
-	MeshParentMAC  string    `json:"mesh_parent_mac,omitempty"`
-	BehindMesh     bool      `json:"-"` // Parent identity may be missing. Never attribute the backhaul port.
-	IsMeshNode     bool      `json:"is_mesh_node,omitempty"`
-	MeshName       string    `json:"mesh_name,omitempty"`
-	IPv6           string    `json:"ipv6,omitempty"`
-	IPv6Addrs      []string  `json:"ipv6_addrs,omitempty"`
-	UptimeSeconds  int64     `json:"uptime_seconds,omitempty"`
-	UUCoexist      bool      `json:"uu_coexist"`
-	SmartHome      bool      `json:"smart_home"`
-	Paused         bool      `json:"internet_paused"`
-	PauseUntil     int64     `json:"pause_until,omitempty"`
-	ConnCount      int       `json:"conn_count"`
-	RateSource     string    `json:"rate_source,omitempty"` // "wifi" | "port" | "laninfo" | "" (empty = conntrack estimate)
-	RxBps          int64     `json:"rx_bps"`
-	TxBps          int64     `json:"tx_bps"`
-	Signal         int       `json:"signal_dbm,omitempty"`
-	LinkMbps       float64   `json:"link_mbps,omitempty"`
-	WiFiMode       string    `json:"wifi_mode,omitempty"`
-	Internal       bool      `json:"internal,omitempty"`
-	RxBpsEst       int64     `json:"rx_bps_est"`
-	TxBpsEst       int64     `json:"tx_bps_est"`
-	RxBytesEst     uint64    `json:"rx_bytes_est"`
-	TxBytesEst     uint64    `json:"tx_bytes_est"`
+	AccessV4         string    `json:"access_ipv4,omitempty"`
+	AccessV6         string    `json:"access_ipv6,omitempty"`
+	Route            string    `json:"route,omitempty"`
+	RouteSlot        int       `json:"route_slot,omitempty"`
+	MAC              string    `json:"mac"`
+	IP               string    `json:"ip,omitempty"`
+	Hostname         string    `json:"hostname,omitempty"`
+	Alias            string    `json:"alias,omitempty"`
+	StockAlias       string    `json:"stock_alias,omitempty"`
+	StockSyncOK      *bool     `json:"stock_sync_ok,omitempty"`
+	StockSyncError   string    `json:"stock_sync_error,omitempty"`
+	Icon             string    `json:"icon,omitempty"`
+	Role             Role      `json:"role"`
+	AdblockBypass    bool      `json:"adblock_bypass"`
+	IgnoreHighUpload bool      `json:"ignore_high_upload,omitempty"`
+	Known            bool      `json:"known"`
+	Online           bool      `json:"online"`
+	LastSeen         time.Time `json:"last_seen"`
+	Vendor           string    `json:"vendor,omitempty"`
+	Interface        string    `json:"interface,omitempty"`
+	ConnectionType   string    `json:"connection_type,omitempty"`
+	PortLabel        string    `json:"port_label,omitempty"`
+	WiFiBand         string    `json:"wifi_band,omitempty"`
+	MeshParent       string    `json:"mesh_parent,omitempty"`
+	MeshParentMAC    string    `json:"mesh_parent_mac,omitempty"`
+	BehindMesh       bool      `json:"-"` // Parent identity may be missing. Never attribute the backhaul port.
+	IsMeshNode       bool      `json:"is_mesh_node,omitempty"`
+	MeshName         string    `json:"mesh_name,omitempty"`
+	IPv6             string    `json:"ipv6,omitempty"`
+	IPv6Addrs        []string  `json:"ipv6_addrs,omitempty"`
+	UptimeSeconds    int64     `json:"uptime_seconds,omitempty"`
+	UUCoexist        bool      `json:"uu_coexist"`
+	SmartHome        bool      `json:"smart_home"`
+	Paused           bool      `json:"internet_paused"`
+	PauseUntil       int64     `json:"pause_until,omitempty"`
+	ConnCount        int       `json:"conn_count"`
+	RateSource       string    `json:"rate_source,omitempty"` // "wifi" | "port" | "laninfo" | "" (empty = conntrack estimate)
+	RxBps            int64     `json:"rx_bps"`
+	TxBps            int64     `json:"tx_bps"`
+	Signal           int       `json:"signal_dbm,omitempty"`
+	LinkMbps         float64   `json:"link_mbps,omitempty"`
+	WiFiMode         string    `json:"wifi_mode,omitempty"`
+	Internal         bool      `json:"internal,omitempty"`
+	RxBpsEst         int64     `json:"rx_bps_est"`
+	TxBpsEst         int64     `json:"tx_bps_est"`
+	RxBytesEst       uint64    `json:"rx_bytes_est"`
+	TxBytesEst       uint64    `json:"tx_bytes_est"`
 }
 
 // WANLinkSample is one per-WAN live 2 s rate sample embedded in TrafficSample
@@ -331,6 +332,7 @@ type StorageStatus struct {
 	PluginTotalBytes       int64 `json:"plugin_total_bytes"`
 	PluginInstalledBytes   int64 `json:"plugin_installed_bytes"`
 	RuntimeFreeBytes       int64 `json:"runtime_free_bytes"`
+	RuntimeTotalBytes      int64 `json:"runtime_total_bytes"`
 }
 
 // DeviceSummary is the headline device counters.
@@ -391,11 +393,15 @@ type CPUStatus struct {
 type MeshNode struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
+	Alias         string `json:"alias,omitempty"`
+	StockName     string `json:"stock_name,omitempty"`
+	StockAlias    string `json:"stock_alias,omitempty"`
 	Model         string `json:"model,omitempty"`
 	MAC           string `json:"mac,omitempty"`
 	IP            string `json:"ip,omitempty"`
 	Online        bool   `json:"online"`
-	Backhaul      string `json:"backhaul,omitempty"` // "wired" | "wireless" | "unknown"
+	StockOffline  bool   `json:"stock_offline,omitempty"` // P1905 reports offline with 0 attributed clients, only LAN IP reachable
+	Backhaul      string `json:"backhaul,omitempty"`      // "wired" | "wireless" | "unknown"
 	Interface     string `json:"interface,omitempty"`
 	PortLabel     string `json:"port_label,omitempty"`
 	Band          string `json:"band,omitempty"`

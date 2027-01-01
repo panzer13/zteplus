@@ -280,7 +280,9 @@ func probeInterrupted(err error) bool {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "xtables lock") || strings.Contains(low, "another app is currently holding")
+	return strings.Contains(low, "xtables lock") ||
+		strings.Contains(low, "another app is currently holding") ||
+		strings.Contains(low, "resource temporarily unavailable")
 }
 
 func (m *Manager) listChain(ctx context.Context, table, chain string) (string, error) {

@@ -401,7 +401,7 @@ async function loadMaintenanceAutoCheck() {
           export const networkRows = () => []
           export const describeSystemUpdateProgress = () => undefined, mergeUpdateProgress = (a) => a, parseReleaseNotesBlocks = () => [], resolveGuardQuickState = () => ({ label: '过滤中', tone: 'green' }), resolveUpdateCheckState = () => ({ state: 'unchecked', label: '', tone: 'muted' })
           export const describeUploadProgress = () => undefined, newMarketOpId = () => 'op'
-          export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Facts = noop, Failure = noop, Modal = noop, Toggle = noop, bytes = () => '', copyText = async () => {}, time = () => '', useAction = () => ({}), useConsole = () => ({ status: {} })
+          export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Facts = noop, Failure = noop, Modal = noop, Select = noop, Selection = noop, Toggle = noop, bytes = () => '', copyText = async () => {}, time = () => '', useAction = () => ({}), useConsole = () => ({ status: {} })
         `,
         loader: 'js',
       }))
@@ -485,4 +485,45 @@ test('UpdateCard exposes prefer_direct GitHub toggle with automatic mirror fallb
   assert.equal(maintenanceSrc.includes('prefer_direct'), true)
   assert.equal(maintenanceSrc.includes('优先直连 GitHub（失败仍自动回退镜像）'), true)
   assert.equal(maintenanceSrc.includes('同时作用于系统更新与插件市场'), true)
+})
+
+test('UpdateCard and OnboardingWizard expose scheduled auto-update opt-in without nagging manual upgrades', () => {
+  const maintenanceSrc = readFileSync(new URL('../src/maintenance.tsx', import.meta.url), 'utf8')
+  assert.equal(maintenanceSrc.includes('auto_update'), true)
+  assert.equal(maintenanceSrc.includes('auto_update_time'), true)
+  assert.equal(maintenanceSrc.includes('auto_update_interval_days'), true)
+  assert.equal(maintenanceSrc.includes('auto_update_weekday'), true)
+  assert.equal(maintenanceSrc.includes('更新方式'), true)
+  assert.equal(maintenanceSrc.includes('定时自动更新'), true)
+  assert.equal(maintenanceSrc.includes('自动升级周期'), true)
+  assert.equal(maintenanceSrc.includes('每周升级星期'), true)
+  assert.equal(maintenanceSrc.includes('自动升级维护时段'), true)
+  assert.equal(maintenanceSrc.includes('不再提醒'), true)
+  assert.equal(maintenanceSrc.includes('zteplus_auto_update_tip_dismissed'), true)
+
+  const onboardingSrc = readFileSync(new URL('../src/onboarding.tsx', import.meta.url), 'utf8')
+  assert.equal(onboardingSrc.includes('auto_update'), true)
+  assert.equal(onboardingSrc.includes('定时自动升级官方签名新版'), true)
+  assert.equal(onboardingSrc.includes('zteplus_auto_update_tip_dismissed'), true)
+  assert.equal(onboardingSrc.includes('zteplus_onboarding_seen'), true)
+  assert.equal(onboardingSrc.includes('updateInfo.data && updateInfo.data.online_enabled !== false'), true)
+  // Closing step 1 with the X button must not silently mutate auto_update.
+  assert.equal(onboardingSrc.includes("finish('/', false)"), true)
+
+  const systemSrc = readFileSync(new URL('../src/system.tsx', import.meta.url), 'utf8')
+  assert.equal(systemSrc.includes('zteplus_onboarding_seen'), true)
+
+  // High-upload neutral copy & per-device ignore, plus community plugin third-party disclaimer.
+  const trafficSrc = readFileSync(new URL('../src/traffic.tsx', import.meta.url), 'utf8')
+  assert.equal(trafficSrc.includes('疑似 PCDN'), false)
+  assert.equal(trafficSrc.includes('ignore_high_upload'), true)
+  assert.equal(trafficSrc.includes('含内网互传'), true)
+
+  const devicesSrc = readFileSync(new URL('../src/devices.tsx', import.meta.url), 'utf8')
+  assert.equal(devicesSrc.includes('ignore_high_upload'), true)
+  assert.equal(devicesSrc.includes('忽略高上传提示'), true)
+
+  const marketSrc = readFileSync(new URL('../src/plugin-market.tsx', import.meta.url), 'utf8')
+  assert.equal(marketSrc.includes('非 ZTEPlus 官方出品'), true)
+  assert.equal(marketSrc.includes('needsThirdPartyAck'), true)
 })

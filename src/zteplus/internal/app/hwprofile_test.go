@@ -14,6 +14,7 @@ import (
 
 	"zteplus/internal/config"
 	"zteplus/internal/hwprofile"
+	"zteplus/internal/model"
 	"zteplus/internal/server"
 	"zteplus/internal/stocktune"
 )
@@ -367,6 +368,51 @@ func (e fakeBridgeEntry) IsDir() bool                { return false }
 func (e fakeBridgeEntry) Type() os.FileMode          { return 0 }
 func (e fakeBridgeEntry) Info() (os.FileInfo, error) { return nil, os.ErrNotExist }
 
+type liveBridgeFS struct{ fakeBridgeFS }
+
+func (f liveBridgeFS) Stat(path string) (os.FileInfo, error) {
+	if path == "/sys/class/net/eth0" || path == "/sys/class/net/eth4" {
+		return nil, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func TestSR7420LiveWANPrecedence(t *testing.T) {
+	const bridge = "/sys/class/net/br0/brif"
+	for _, tc := range []struct {
+		name, bridge, override, want, source, after string
+		live                                        bool
+	}{
+		{"automatic", "br0", "", "eth4", "bridge", "eth0", true},
+		{"pinned", "br0", "eth2", "eth2", "config", "eth2", false},
+		{"pinned to detected WAN", "br0", "eth4", "eth4", "config", "eth4", false},
+		{"custom bridge", "br-lan", "", "eth3", "bridge", "eth3", false},
+		{"startup in AP mode", "br0", "", "", "unverified", "eth0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := liveBridgeFS{fakeBridgeFS{dirs: map[string][]string{
+				bridge:                       {"eth0", "eth1", "eth2", "eth3"},
+				"/sys/class/net/br-lan/brif": {"eth0", "eth1", "eth2", "eth4"},
+			}}}
+			if tc.source == "unverified" {
+				fs.dirs[bridge] = append(fs.dirs[bridge], "eth4")
+			}
+			hw := hwprofile.Profile{BoardType: "SR7420", ExplicitWANPort: true, Ports: []hwprofile.EthPort{
+				{Name: "eth0", Role: "wan"}, {Name: "eth1", Role: "lan"}, {Name: "eth2", Role: "lan"}, {Name: "eth3", Role: "lan"}, {Name: "eth4", Role: "lan"},
+			}}
+			wan, source, _ := configureWANPorts(fs, config.DataplaneConfig{BrIface: tc.bridge, WanPort: tc.override}, &hw)
+			if wan != tc.want || source != tc.source || hw.UsesBridgePorts() != tc.live || hwprofile.WANPortName(hw.Ports) != tc.want {
+				t.Fatalf("startup: wan=%s source=%s live=%v ports=%+v", wan, source, hw.UsesBridgePorts(), hw.Ports)
+			}
+			fs.dirs[bridge] = []string{"eth1", "eth2", "eth3", "eth4"}
+			hwprofile.RefreshDynamic(context.Background(), &hw, fs, nil)
+			if got := hwprofile.WANPortName(hw.Ports); got != tc.after {
+				t.Fatalf("refresh: WAN %q, want %q", got, tc.after)
+			}
+		})
+	}
+}
+
 func TestResolveStartupWANPortPrecedenceAndDiagnostics(t *testing.T) {
 	makePorts := func() []hwprofile.EthPort {
 		return []hwprofile.EthPort{
@@ -395,14 +441,22 @@ func TestResolveStartupWANPortPrecedenceAndDiagnostics(t *testing.T) {
 		t.Fatalf("explicit override = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
 	}
 
-	// 3. Invalid/unmapped dataplane.wan_port is ignored without corrupting ports.
+	// 3. Invalid/unmapped dataplane.wan_port is ignored while still running
+	// bridge auto-detection and ambiguous-bridge fail-closed checks.
 	ports = makePorts()
 	wan, src, ign = resolveStartupWANPort(brFS, config.DataplaneConfig{BrIface: "br0", WanPort: "eth7"}, ports)
+	if wan != "eth4" || src != "bridge" || ign != "eth7" || hwprofile.WANPortName(ports) != "eth4" {
+		t.Fatalf("ignored override with blind-mate bridge = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
+	}
+	noBrFS := fakeBridgeFS{dirs: map[string][]string{}}
+	ports = makePorts()
+	wan, src, ign = resolveStartupWANPort(noBrFS, config.DataplaneConfig{BrIface: "br0", WanPort: "eth7"}, ports)
 	if wan != "eth0" || src != "ignored" || ign != "eth7" || hwprofile.WANPortName(ports) != "eth0" {
-		t.Fatalf("ignored override = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
+		t.Fatalf("ignored override without bridge remap = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
 	}
 
-	// 3b. Declared WAN bridged in br0 with ambiguous non-bridge uplinks fails closed (unverified).
+	// 3b. Declared WAN bridged in br0 with ambiguous non-bridge uplinks fails closed (unverified),
+	// including when an invalid dataplane.wan_port override was configured.
 	ambigFS := fakeBridgeFS{dirs: map[string][]string{
 		"/sys/class/net/br0/brif": {"eth0", "eth2", "eth3", "wlan0"},
 	}}
@@ -410,6 +464,11 @@ func TestResolveStartupWANPortPrecedenceAndDiagnostics(t *testing.T) {
 	wan, src, ign = resolveStartupWANPort(ambigFS, config.DataplaneConfig{BrIface: "br0"}, ports)
 	if wan != "" || src != "unverified" || ign != "" || hwprofile.WANPortName(ports) != "" {
 		t.Fatalf("unverified bridged WAN = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
+	}
+	ports = makePorts()
+	wan, src, ign = resolveStartupWANPort(ambigFS, config.DataplaneConfig{BrIface: "br0", WanPort: "eth7"}, ports)
+	if wan != "" || src != "unverified" || ign != "eth7" || hwprofile.WANPortName(ports) != "" {
+		t.Fatalf("ignored override with ambiguous bridged WAN = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
 	}
 
 	// 4. ExportDiagnostics includes ports and explicit_wan_port for blind-mate triage.
@@ -452,5 +511,56 @@ func TestResolveStartupWANPortPrecedenceAndDiagnostics(t *testing.T) {
 	}
 	if !diag.Hardware.ExplicitWANPort || len(diag.Hardware.Ports) != 5 || hwprofile.WANPortName(diag.Hardware.Ports) != "eth4" {
 		t.Fatalf("diagnostics hardware ports = %+v", diag.Hardware)
+	}
+}
+
+func TestStartupLoadsPortSilkIntoHardwareAndDevices(t *testing.T) {
+	dir := t.TempDir()
+	hw := hwprofile.Profile{
+		BoardType:       "SR7410",
+		Tier:            hwprofile.TierStandard,
+		ExplicitWANPort: true,
+		Ports: []hwprofile.EthPort{
+			{Name: "eth0", MaxSpeedMbps: 2500, Role: "wan", LinkUp: true},
+			{Name: "eth1", MaxSpeedMbps: 2500, Role: "lan", LinkUp: true},
+			{Name: "eth2", MaxSpeedMbps: 1000, Role: "lan", LinkUp: true},
+			{Name: "eth3", MaxSpeedMbps: 1000, Role: "lan", LinkUp: true},
+			{Name: "eth4", MaxSpeedMbps: 1000, Role: "lan", LinkUp: true},
+		},
+		Limits: hwprofile.LimitsForTier(hwprofile.TierStandard),
+	}
+	a, err := New(Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         filepath.Join(dir, "run"),
+		Plane:              &fakePlane{guard: true},
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "plugin-config"),
+		PluginDecompressor: fakeXZ{},
+		Hardware:           &hw,
+		FreeSpace:          func(string) (int64, error) { return 20 << 20, nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	// Simulate stock DevInfo.DeviceSummary silk as startup would read it.
+	if !hwprofile.ApplyPortSilk(a.hw.Ports, []byte(`<DM name="DeviceSummary" val="E-1-LAN4,E-1-LAN3,E-1-LAN2,E-2.5-LAN1,W-2.5-WAN"/>`), "eth0") {
+		t.Fatal("ApplyPortSilk failed")
+	}
+	silk := hwprofile.PortSilkMap(a.hw.Ports)
+	if len(silk) != 5 || silk["eth0"] != "W-2.5-WAN" || silk["eth4"] != "E-1-LAN4" {
+		t.Fatalf("silk map = %v", silk)
+	}
+	a.devs.SetPortSilk(silk)
+	// Blind-mate remap: eth4 becomes WAN so eth0 joins the LAN role set.
+	hwprofile.ApplyWANPort(a.hw.Ports, "eth4")
+	a.devs.SetWANPort("eth4")
+	a.devs.Refresh()
+
+	devs := []model.Device{{MAC: "02:00:00:00:00:01", Interface: "eth0", ConnectionType: "wired", Online: true}}
+	a.devs.ApplyDeviceLinkMeta(devs, nil)
+	if devs[0].PortLabel != "W-2.5-WAN" {
+		t.Fatalf("device label from silk = %+v", devs[0])
 	}
 }

@@ -183,6 +183,8 @@ Core architecture invariants enforced by CI:
 
 ## Credits & Support
 
+> Thank you to everyone who has contributed to ZTEPlus in any way — whether or not your name appears in the contributors list, you are part of this open-source ecosystem.
+
 Heartfelt thanks to every [**code contributor**](https://github.com/MiohalationM/zteplus/graphs/contributors), **open-source plugin developer**, **community member who suggested features, reported bugs, or tested hardware**, upstream open-source projects, and every **voluntary sponsor** — view the full [**Credits & Sponsors List**](docs/SPONSORS.md).
 
 Maintained independently in spare time with zero paywalls. If ZTEPlus saved you hours of tinkering, voluntary support via [**Afdian**](https://afdian.com/a/miohalation) or the WeChat reward QR below helps buy the author a coffee or chip in for AI subscriptions (add a nickname note to be credited as requested; unnoted real names are masked to only the last character — see [**rules & list**](docs/SPONSORS.md)).

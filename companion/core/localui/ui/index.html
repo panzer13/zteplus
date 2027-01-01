@@ -107,6 +107,7 @@
             <option value="sr6001t">中兴巡天青春版 AX1500（ZXSLC SR6001_T · 仅基础工具箱）</option>
             <option value="e2631t">中兴巡天 AX3000T（ZXHN E2631_T · 仅基础工具箱）</option>
           </select>
+          <div id="gateProfileHint" class="muted" hidden></div>
         </div>
         <div class="field compact">
           <span>SSH 私钥</span>
@@ -254,8 +255,8 @@
           <p id="update-banner-detail" class="muted"></p>
         </div>
         <div class="row tight">
-          <button id="btn-self-update-tool" type="button" class="primary small" hidden>一键更新工具箱</button>
-          <button id="btn-upgrade-router" type="button" class="primary small" hidden>平滑升级路由器端</button>
+          <button id="btn-self-update-tool" type="button" class="primary small" hidden>更新工具箱</button>
+          <button id="btn-upgrade-router" type="button" class="ghost small" hidden>更新路由器端</button>
           <a id="btn-release-page" class="btn-link ghost small" href="#" target="_blank" rel="noreferrer" hidden>查看更新 ↗</a>
         </div>
       </div>
@@ -710,6 +711,10 @@
     <h2 id="dialog-title">确认</h2>
     <p id="dialog-text" class="muted"></p>
     <div id="dialog-plan" class="plan-box" hidden></div>
+    <label id="dialog-ack-wrap" class="check dialog-ack" hidden>
+      <input id="dialog-ack" type="checkbox">
+      <span id="dialog-ack-text"></span>
+    </label>
     <div class="row end">
       <button id="dialog-cancel" value="cancel" class="ghost small" type="submit">取消</button>
       <button id="dialog-ok" value="ok" class="danger small" type="submit">确认</button>
@@ -864,8 +869,8 @@
       </label>
       <div class="row tight about-update-actions">
         <button id="btn-about-check-update" type="button" class="ghost small">立即检查更新</button>
-        <button id="btn-about-self-update" type="button" class="primary small" hidden>一键更新工具箱</button>
-        <button id="btn-about-upgrade-router" type="button" class="ghost small" hidden>平滑升级路由器端</button>
+        <button id="btn-about-self-update" type="button" class="primary small" hidden>更新工具箱</button>
+        <button id="btn-about-upgrade-router" type="button" class="ghost small" hidden>更新路由器端</button>
       </div>
       <div id="about-verify-note" class="muted about-verify-note"></div>
     </div>

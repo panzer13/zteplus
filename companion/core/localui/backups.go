@@ -18,23 +18,25 @@ import (
 
 // BackupEntry describes one saved config.bin backup inside <workDir>/backups/.
 type BackupEntry struct {
-	SameDevice       bool     `json:"same_device"`
-	ID               string   `json:"id"`
-	RelPath          string   `json:"rel_path"`
-	DirName          string   `json:"dir_name"`
-	Host             string   `json:"host,omitempty"`
-	ProfileID        string   `json:"profile_id,omitempty"`
-	Model            string   `json:"model,omitempty"`
-	Firmware         string   `json:"firmware,omitempty"`
-	FirmwareRecorded bool     `json:"firmware_recorded"`
-	CreatedAt        string   `json:"created_at"`
-	SizeBytes        int64    `json:"size_bytes"`
-	Verified         bool     `json:"verified"`
-	CleanStock       *bool    `json:"clean_stock,omitempty"`
-	ConfigFlags      []string `json:"config_flags,omitempty"`
-	DownloadURL      string   `json:"download_url"`
-	ConfigBinPath    string   `json:"config_bin_path"`
-	SHA256           string   `json:"sha256,omitempty"`
+	SameDevice        bool     `json:"same_device"`
+	ID                string   `json:"id"`
+	RelPath           string   `json:"rel_path"`
+	DirName           string   `json:"dir_name"`
+	Host              string   `json:"host,omitempty"`
+	ProfileID         string   `json:"profile_id,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	Firmware          string   `json:"firmware,omitempty"`
+	FirmwareRecorded  bool     `json:"firmware_recorded"`
+	CreatedAt         string   `json:"created_at"`
+	SizeBytes         int64    `json:"size_bytes"`
+	Verified          bool     `json:"verified"`
+	CleanStock        *bool    `json:"clean_stock,omitempty"`
+	StockUUPending    bool     `json:"stock_uu_pending,omitempty"`
+	ConfigFlags       []string `json:"config_flags,omitempty"`
+	DownloadURL       string   `json:"download_url"`
+	BundleDownloadURL string   `json:"bundle_download_url,omitempty"`
+	ConfigBinPath     string   `json:"config_bin_path"`
+	SHA256            string   `json:"sha256,omitempty"`
 }
 
 // deviceJSONHints reads optional profile_id / boardtype / firmware hints from
@@ -268,14 +270,16 @@ func listBackupsForDevice(workDir string, live *workflow.InspectResult) ([]Backu
 					Model:            model,
 					Firmware:         firmware,
 					FirmwareRecorded: recorded, SameDevice: verified && m.MatchesInspection(live),
-					CreatedAt:     createdAt.Format(time.RFC3339),
-					SizeBytes:     cfgFi.Size(),
-					Verified:      verified,
-					CleanStock:    cleanStock,
-					ConfigFlags:   configFlags,
-					DownloadURL:   "/api/backups/download?path=" + url.QueryEscape(name),
-					ConfigBinPath: realCfg,
-					SHA256:        sha,
+					CreatedAt:         createdAt.Format(time.RFC3339),
+					SizeBytes:         cfgFi.Size(),
+					Verified:          verified,
+					CleanStock:        cleanStock,
+					StockUUPending:    cleanStock != nil && !*cleanStock && workflow.IsStockUUPendingOnlyFlags(configFlags),
+					ConfigFlags:       configFlags,
+					DownloadURL:       "/api/backups/download?path=" + url.QueryEscape(name),
+					BundleDownloadURL: "/api/backups/download?path=" + url.QueryEscape(name) + "&format=zip",
+					ConfigBinPath:     realCfg,
+					SHA256:            sha,
 				},
 				created: createdAt,
 			})
@@ -308,18 +312,19 @@ func listBackupsForDevice(workDir string, live *workflow.InspectResult) ([]Backu
 			}
 			items = append(items, sortable{
 				entry: BackupEntry{
-					ID:            name,
-					RelPath:       name,
-					DirName:       "",
-					ProfileID:     profileID,
-					Model:         model,
-					CreatedAt:     createdAt.Format(time.RFC3339),
-					SizeBytes:     fi.Size(),
-					Verified:      false,
-					CleanStock:    cleanStock,
-					ConfigFlags:   configFlags,
-					DownloadURL:   "/api/backups/download?path=" + url.QueryEscape(name),
-					ConfigBinPath: realCand,
+					ID:             name,
+					RelPath:        name,
+					DirName:        "",
+					ProfileID:      profileID,
+					Model:          model,
+					CreatedAt:      createdAt.Format(time.RFC3339),
+					SizeBytes:      fi.Size(),
+					Verified:       false,
+					CleanStock:     cleanStock,
+					StockUUPending: cleanStock != nil && !*cleanStock && workflow.IsStockUUPendingOnlyFlags(configFlags),
+					ConfigFlags:    configFlags,
+					DownloadURL:    "/api/backups/download?path=" + url.QueryEscape(name),
+					ConfigBinPath:  realCand,
 				},
 				created: createdAt,
 			})

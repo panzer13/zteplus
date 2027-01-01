@@ -38,7 +38,7 @@ const liteUndoCmd = `cd ` + LiteDir +
 const liteCommitCmd = `cd ` + LiteDir + ` && [ -f config.json.pending ] && sync && rm -f config.json.pending && sync`
 
 func liteRunChecked(ctx context.Context, tr Transport, cmd, label string) error {
-	_, _, rc, err := tr.Run(ctx, cmd)
+	_, _, rc, err := runWithMinTimeout(ctx, tr, cmd, liteTelnetWriteTimeout)
 	if err != nil || rc != 0 {
 		return fmt.Errorf("Lite %s未确认，请核对设备状态", label)
 	}

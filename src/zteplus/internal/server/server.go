@@ -29,6 +29,7 @@ import (
 // Config wires the HTTP layer.
 type Config struct {
 	Restart        func()
+	Reboot         func()
 	Listen         string
 	PanelDir       string
 	SessionTTL     time.Duration
@@ -67,6 +68,7 @@ type Server struct {
 	backupGate           sync.Mutex
 	feedGate             sync.Mutex
 	rpkgGate             sync.Mutex
+	powerPending         atomic.Bool
 	pluginUpdateCheckMu  sync.Mutex
 	pluginUpdateChecking bool
 	pluginUpdateSeq      atomic.Uint64
@@ -155,6 +157,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/traffic/devices", s.authRead(s.handleDeviceTraffic))
 	mux.HandleFunc("GET /api/v1/traffic/devices/export", s.authRead(s.handleDeviceTrafficExport))
 	mux.HandleFunc("POST /api/v1/traffic/devices/export", s.authMutate(s.handleDeviceTrafficExport))
+	mux.HandleFunc("POST /api/v1/traffic/wan-breakdown", s.authMutate(s.handleWANBreakdown))
+	mux.HandleFunc("POST /api/v1/traffic/devices/clear", s.authMutate(s.handleDeviceTrafficClear))
 
 	mux.HandleFunc("POST /api/v1/system/backup", s.authMutate(s.handleBackup))
 	mux.HandleFunc("GET /api/v1/system/backup/usb", s.authRead(s.handleUSBBackupList))
@@ -190,6 +194,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/adblock/pause", s.authMutate(s.handleAdblockPause))
 	mux.HandleFunc("POST /api/v1/adblock/resume", s.authMutate(s.handleAdblockResume))
 	mux.HandleFunc("GET /api/v1/adblock/logs", s.authRead(s.handleAdblockLogs))
+	mux.HandleFunc("GET /api/v1/adblock/top", s.authRead(s.handleAdblockTop))
 	mux.HandleFunc("DELETE /api/v1/adblock/logs", s.authMutate(s.handleAdblockLogsClear))
 	mux.HandleFunc("POST /api/v1/adblock/whitelist", s.authMutate(s.handleWhitelistAdd))
 	mux.HandleFunc("DELETE /api/v1/adblock/whitelist/{domain}", s.authMutate(s.handleWhitelistDelete))
@@ -290,6 +295,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/system/network-summary", s.authRead(s.handleNetworkSummary))
 	mux.HandleFunc("POST /api/v1/system/doctor", s.authMutate(s.handleDoctor))
 	mux.HandleFunc("POST /api/v1/system/diagnostics/export", s.authMutate(s.handleDiagnostics))
+	mux.HandleFunc("POST /api/v1/system/restart", s.authMutate(s.handleSystemRestart))
+	mux.HandleFunc("POST /api/v1/system/reboot", s.authMutate(s.handleSystemReboot))
 
 	// Lightweight DNS optimiser.
 	mux.HandleFunc("GET /api/v1/dns", s.authRead(s.handleDNS))
@@ -835,6 +842,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 type deviceTrafficBackend interface {
 	DeviceTraffic(days int, includeDaily bool) stewards.DeviceTrafficReport
 	MarkDeviceTrafficExported()
+	ClearDeviceTraffic(scope string, days int) (int, error)
 }
 
 func parseDeviceTrafficDays(r *http.Request) int {
@@ -864,6 +872,62 @@ func (s *Server) handleDeviceTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	days := parseDeviceTrafficDays(r)
 	writeJSON(w, http.StatusOK, tb.DeviceTraffic(days, false))
+}
+
+type wanBreakdownBackend interface {
+	SetWANBreakdown(enabled bool) (stewards.WANBreakdownStatus, error)
+}
+
+// handleWANBreakdown toggles per-connection WAN/LAN traffic accounting. The
+// switch writes the in-memory nf_conntrack_acct sysctl and persists the choice
+// in config.traffic.wan_breakdown; devices whose kernel lacks acct get 409.
+func (s *Server) handleWANBreakdown(w http.ResponseWriter, r *http.Request) {
+	wb, ok := s.be.(wanBreakdownBackend)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "unsupported", "当前后端不支持外网流量拆分")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !decodeJSON(w, r, &req, 1024) {
+		return
+	}
+	if req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "缺少 enabled 参数")
+		return
+	}
+	st, err := wb.SetWANBreakdown(*req.Enabled)
+	if err != nil {
+		if errors.Is(err, stewards.ErrWANAccountingUnsupported) {
+			writeError(w, http.StatusConflict, "wan_breakdown_unsupported", "当前内核不支持 nf_conntrack_acct，无法开启外网流量拆分")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "wan_breakdown_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleDeviceTrafficClear(w http.ResponseWriter, r *http.Request) {
+	tb, ok := s.be.(deviceTrafficBackend)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "unsupported", "当前后端不支持清空按设备累计流量")
+		return
+	}
+	var req struct {
+		Scope string `json:"scope"`
+		Days  int    `json:"days"`
+	}
+	if !decodeJSON(w, r, &req, 512) {
+		return
+	}
+	cleared, err := tb.ClearDeviceTraffic(strings.ToLower(strings.TrimSpace(req.Scope)), req.Days)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "clear_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
 func (s *Server) handleDeviceTrafficExport(w http.ResponseWriter, r *http.Request) {
@@ -1165,6 +1229,16 @@ func (s *Server) handleAdblockLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	slices.Reverse(entries)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+// handleAdblockTop ranks blocked domains since startup or the last log clear.
+func (s *Server) handleAdblockTop(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var top []dnsguard.DomainCount
+	if da, ok := s.be.(dnsAnalyticsBackend); ok {
+		top = da.DNSAnalytics(intQuery(r, "limit", 50, 1, 50)).TopBlocked
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"domains": top})
 }
 
 func (s *Server) handleAdblockLogsClear(w http.ResponseWriter, r *http.Request) {
@@ -1534,6 +1608,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"cpk_plugins":         false, "rpkg_plugins": signed, "timeline": events,
 			"ipv6_guard": true, "wol": true,
 			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true, "stock_tuning": stockTuningSupported,
+			"service_restart": s.cfg.Restart != nil, "system_reboot": s.cfg.Reboot != nil,
 		},
 		"limits": map[string]any{
 			"resource_tier":              hw.Tier,

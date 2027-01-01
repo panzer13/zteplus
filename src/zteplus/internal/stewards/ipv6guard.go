@@ -24,10 +24,11 @@ type CmdRunner interface {
 // IPv6Guard manages dynamic-prefix suffix allow rules.  The prefix changes on
 // every PPPoE reconnect, so only the low 64 bits are matched.
 type IPv6Guard struct {
-	mu     sync.Mutex
-	r      CmdRunner
-	last   []config.IPv6Rule
-	active bool
+	mu      sync.Mutex
+	r       CmdRunner
+	last    []config.IPv6Rule
+	active  bool
+	lastErr string
 }
 
 // NewIPv6Guard creates the guard (runner must not be nil for real use).
@@ -94,6 +95,14 @@ func ValidateIPv6Rule(r config.IPv6Rule) (config.IPv6Rule, error) {
 func (g *IPv6Guard) Apply(ctx context.Context, rules []config.IPv6Rule) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	enabled, err := normalizeEnabledIPv6Rules(rules)
+	if err != nil {
+		return err
+	}
+	return g.applyLocked(ctx, enabled)
+}
+
+func normalizeEnabledIPv6Rules(rules []config.IPv6Rule) ([]config.IPv6Rule, error) {
 	enabled := make([]config.IPv6Rule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
@@ -101,17 +110,27 @@ func (g *IPv6Guard) Apply(ctx context.Context, rules []config.IPv6Rule) error {
 		}
 		n, err := ValidateIPv6Rule(r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		enabled = append(enabled, n)
 	}
+	return enabled, nil
+}
+
+func (g *IPv6Guard) applyLocked(ctx context.Context, enabled []config.IPv6Rule) error {
 	if err := g.ensureChainLocked(ctx); err != nil {
+		g.active = false
+		g.lastErr = err.Error()
 		return err
 	}
 	if err := g.ensureJumpLocked(ctx); err != nil {
+		g.active = false
+		g.lastErr = err.Error()
 		return err
 	}
 	if err := g.flushLocked(ctx, IPv6Chain); err != nil {
+		g.active = false
+		g.lastErr = err.Error()
 		return err
 	}
 	for _, r := range enabled {
@@ -130,13 +149,169 @@ func (g *IPv6Guard) Apply(ctx context.Context, rules []config.IPv6Rule) error {
 				"-j", "ACCEPT",
 			}
 			if err := g.addLocked(ctx, IPv6Chain, spec); err != nil {
+				g.active = false
+				g.lastErr = err.Error()
 				return err
 			}
 		}
 	}
 	g.last = enabled
 	g.active = true
+	g.lastErr = ""
 	return nil
+}
+
+// Reconcile checks whether enabled IPv6 allow rules are still intact in
+// ip6tables (chain present, single FORWARD jump before stock drop chains, and
+// all suffix/proto/port rules present). If anything was wiped or reordered
+// (e.g. after PPPoE redial or late ip6tables boot), it re-applies them.
+func (g *IPv6Guard) Reconcile(ctx context.Context, rules []config.IPv6Rule) (repaired bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	enabled, err := normalizeEnabledIPv6Rules(rules)
+	if err != nil {
+		g.lastErr = err.Error()
+		return false, err
+	}
+	if len(enabled) == 0 {
+		if g.active || len(g.last) > 0 || g.lastErr != "" {
+			if err := g.flushLocked(ctx, IPv6Chain); err != nil {
+				g.lastErr = err.Error()
+				return false, err
+			}
+			g.last = nil
+			g.active = false
+			g.lastErr = ""
+			return true, nil
+		}
+		g.last = nil
+		g.lastErr = ""
+		return false, nil
+	}
+	if g.intactLocked(ctx, enabled) {
+		g.last = enabled
+		g.active = true
+		g.lastErr = ""
+		return false, nil
+	}
+	if err := g.applyLocked(ctx, enabled); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (g *IPv6Guard) intactLocked(ctx context.Context, enabled []config.IPv6Rule) bool {
+	fwdOut, err := g.ip6(ctx, "-S", "FORWARD")
+	if err != nil || !forwardJumpIntact(fwdOut) {
+		return false
+	}
+	chainOut, err := g.ip6(ctx, "-S", IPv6Chain)
+	if err != nil {
+		return false
+	}
+	type ruleKey struct {
+		suffix string
+		proto  string
+		ports  string
+	}
+	want := make(map[ruleKey]int, len(enabled)*2)
+	wantCount := 0
+	for _, r := range enabled {
+		protos := []string{r.Proto}
+		if r.Proto == "both" {
+			protos = []string{"tcp", "udp"}
+		}
+		ports := make([]string, len(r.Ports))
+		for i, p := range r.Ports {
+			ports[i] = strconv.Itoa(p)
+		}
+		pStr := strings.Join(ports, ",")
+		for _, proto := range protos {
+			want[ruleKey{suffix: r.Suffix, proto: proto, ports: pStr}]++
+			wantCount++
+		}
+	}
+	gotCount := 0
+	for _, line := range splitLines(chainOut) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != IPv6Chain {
+			continue
+		}
+		gotCount++
+		if jumpTo(toks) != "ACCEPT" {
+			return false
+		}
+		k, ok := parseAllowRuleKey(toks[2:])
+		if !ok {
+			return false
+		}
+		if want[k] <= 0 {
+			return false
+		}
+		want[k]--
+	}
+	return gotCount == wantCount
+}
+
+func parseAllowRuleKey(toks []string) (struct {
+	suffix string
+	proto  string
+	ports  string
+}, bool) {
+	var out struct {
+		suffix string
+		proto  string
+		ports  string
+	}
+	for i := 0; i < len(toks)-1; i++ {
+		switch toks[i] {
+		case "-d", "--destination":
+			addr, mask, ok := strings.Cut(toks[i+1], "/")
+			if !ok {
+				return out, false
+			}
+			ip := net.ParseIP(addr)
+			maskIP := net.ParseIP(mask)
+			if ip == nil || ip.To4() != nil || maskIP == nil || maskIP.String() != "::ffff:ffff:ffff:ffff" {
+				return out, false
+			}
+			out.suffix = ip.To16().String()
+			i++
+		case "-p", "--protocol":
+			out.proto = strings.ToLower(toks[i+1])
+			i++
+		case "--dports", "--destination-ports":
+			out.ports = toks[i+1]
+			i++
+		}
+	}
+	if out.suffix == "" || out.proto == "" || out.ports == "" {
+		return out, false
+	}
+	return out, true
+}
+
+func forwardJumpIntact(out string) bool {
+	fwIdx := -1
+	jumpIdx := -1
+	jumpCount := 0
+	ruleIdx := 0
+	for _, line := range splitLines(out) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "FORWARD" {
+			continue
+		}
+		target := jumpTo(toks)
+		if (target == "fwforward" || target == "zone_wan_forward" || target == "zone_lan_forward" || target == "reject") && fwIdx == -1 {
+			fwIdx = ruleIdx
+		}
+		if target == IPv6Chain {
+			jumpCount++
+			jumpIdx = ruleIdx
+		}
+		ruleIdx++
+	}
+	return jumpCount == 1 && (fwIdx == -1 || jumpIdx < fwIdx)
 }
 
 // Remove tears the chain down (uninstall only).
@@ -168,6 +343,7 @@ func (g *IPv6Guard) Remove(ctx context.Context) error {
 		return err
 	}
 	g.active = false
+	g.lastErr = ""
 	return nil
 }
 
@@ -178,11 +354,18 @@ func (g *IPv6Guard) ActiveRules() []config.IPv6Rule {
 	return append([]config.IPv6Rule(nil), g.last...)
 }
 
-// Installed reports the last Apply result.
+// Installed reports the last Apply/Reconcile result.
 func (g *IPv6Guard) Installed() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.active
+}
+
+// LastError returns the most recent ip6tables apply/reconcile error, if any.
+func (g *IPv6Guard) LastError() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lastErr
 }
 
 func (g *IPv6Guard) ensureChainLocked(ctx context.Context) error {
@@ -240,7 +423,11 @@ func (g *IPv6Guard) ensureJumpLocked(ctx context.Context) error {
 func (g *IPv6Guard) flushLocked(ctx context.Context, chain string) error {
 	out, err := g.ip6(ctx, "-S", chain)
 	if err != nil {
-		return nil
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "no chain/target/match") || strings.Contains(msg, "no such chain") || strings.Contains(msg, "does not exist") {
+			return nil
+		}
+		return err
 	}
 	for _, line := range splitLines(out) {
 		toks := strings.Fields(line)

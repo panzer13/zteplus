@@ -92,6 +92,7 @@ export interface Device {
   uptime_seconds?: number
   role: Role
   adblock_bypass: boolean
+  ignore_high_upload?: boolean
   uu_coexist: boolean
   smart_home: boolean
   internet_paused: boolean
@@ -133,8 +134,19 @@ export interface DeviceTrafficItem {
   upload_ratio: number
   upload_ratio_inf?: boolean
   pcdn_suspect?: boolean
+  ignore_high_upload?: boolean
+  possible_local_transfer?: boolean
+  traffic_scope?: string
+  wan_rx_bytes?: number
+  wan_tx_bytes?: number
   days_active: number
   source?: string
+}
+export interface WANBreakdownStatus {
+  enabled: boolean
+  supported: boolean
+  source?: string
+  active_flows?: number
 }
 export interface DeviceTrafficReport {
   days: number
@@ -149,6 +161,10 @@ export interface DeviceTrafficReport {
   last_exported_at?: string
   export_overdue: boolean
   days_since_export?: number
+  wan_total_rx_bytes?: number
+  wan_total_tx_bytes?: number
+  wan_total_complete?: boolean
+  wan_breakdown?: WANBreakdownStatus
   devices: DeviceTrafficItem[]
 }
 export interface Adblock {
@@ -304,10 +320,14 @@ export type UnreadAlertsSummary = {
 export interface MeshNode {
   id: string
   name: string
+  alias?: string
+  stock_name?: string
+  stock_alias?: string
   model?: string
   mac?: string
   ip?: string
   online: boolean
+  stock_offline?: boolean
   backhaul?: 'wired' | 'wireless' | 'unknown' | string
   interface?: string
   port_label?: string

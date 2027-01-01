@@ -500,12 +500,12 @@ func stageExecFileFromRoot(ctx context.Context, slotRoot *os.Root, rel, entryMod
 		}
 		return target, sum, nil
 	}
-	allowed, err := execCacheCopyLimit(cacheRoot, n, maxBudget, maxCap, freeFn)
+	info, err := execCacheCopyLimitInfo(cacheRoot, n, maxBudget, maxCap, freeFn)
 	if err != nil {
 		return "", "", err
 	}
-	if !isXZ && n > allowed {
-		return "", "", fmt.Errorf("%w: 复制入口超出执行缓存预算", ErrSpace)
+	if !isXZ && n > info.allowed {
+		return "", "", formatExecCacheOverflow("复制入口", info)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return "", "", err
@@ -515,27 +515,31 @@ func stageExecFileFromRoot(ctx context.Context, slotRoot *os.Root, rel, entryMod
 	}
 	tmpPath := target + ".tmp-" + newNonce()[:8]
 	if isXZ {
-		if err := rpkg.DecompressXZReader(ctx, f, tmpPath, allowed); err != nil {
+		if err := rpkg.DecompressXZReader(ctx, f, tmpPath, info.allowed); err != nil {
 			_ = os.Remove(tmpPath)
-			if errors.Is(err, rpkg.ErrTooLarge) && allowed < maxCap {
-				return "", "", fmt.Errorf("%w: 解压运行时入口超出执行缓存预算", ErrSpace)
+			_ = os.Remove(dir)
+			if errors.Is(err, rpkg.ErrTooLarge) && info.allowed < maxCap {
+				return "", "", formatExecCacheOverflow("解压运行时入口", info)
 			}
 			return "", "", fmt.Errorf("运行时解压入口失败: %w", err)
 		}
 	} else {
 		dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 		if err != nil {
+			_ = os.Remove(dir)
 			return "", "", fmt.Errorf("复制入口至执行缓存失败: %w", err)
 		}
-		written, copyErr := io.Copy(dst, io.LimitReader(f, allowed+1))
+		written, copyErr := io.Copy(dst, io.LimitReader(f, info.allowed+1))
 		closeErr := dst.Close()
 		if copyErr != nil || closeErr != nil {
 			_ = os.Remove(tmpPath)
+			_ = os.Remove(dir)
 			return "", "", fmt.Errorf("复制入口至执行缓存失败: %w", errors.Join(copyErr, closeErr))
 		}
-		if written > allowed {
+		if written > info.allowed {
 			_ = os.Remove(tmpPath)
-			return "", "", fmt.Errorf("%w: 复制入口超出执行缓存预算", ErrSpace)
+			_ = os.Remove(dir)
+			return "", "", formatExecCacheOverflow("复制入口", info)
 		}
 	}
 	if err := os.Chmod(tmpPath, 0o755); err != nil {

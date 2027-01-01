@@ -254,21 +254,36 @@ func TestLiteSSHStopCancelsWaitingStartWithoutResurrection(t *testing.T) {
 	writeFile("bin/md5sum", "#!/bin/sh\necho \"deadbeef  $1\"\n")
 	writeFile("bin/ifconfig", "#!/bin/sh\n[ \"$1\" = br0 ] && cat "+dir+"/addresses\n")
 	writeFile("bin/pgrep", "#!/bin/sh\nexit 1\n")
-	writeFile("bin/setsid", "#!/bin/sh\nexec \"$@\"\n")
-	// Slow 1s wait ticks slightly so stop.sh runs mid-wait before IP arrives.
+	writeFile("bin/setsid", "#!/bin/sh\ncase \"$*\" in\n    *--watch-lan*|*--wait-lan*)\n        _m=\""+dir+"/waiter.$$.alive\"\n        : > \"$_m\"\n        \"$@\"\n        _rc=$?\n        rm -f \"$_m\"\n        exit $_rc\n        ;;\nesac\nexec \"$@\"\n")
+	// Slow wait ticks slightly so stop.sh runs mid-wait before IP arrives.
 	realSleep, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Skip("missing sleep")
 	}
 	writeFile("bin/sleep", "#!/bin/sh\nexec "+realSleep+" 0.08\n")
 
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(dir, "dropbear-lite-wait"))
+		_ = os.Remove(filepath.Join(dir, "dropbear-lite-watch"))
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if matches, _ := filepath.Glob(filepath.Join(dir, "waiter.*.alive")); len(matches) == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	start := time.Now()
 	startCmd := exec.Command(sh, filepath.Join(dir, "ssh/start.sh"))
 	startCmd.Dir = dir
 	startCmd.Env = []string{"PATH=" + filepath.Join(dir, "bin")}
-	if err := startCmd.Start(); err != nil {
-		t.Fatal(err)
+	if out, err := startCmd.CombinedOutput(); err != nil {
+		t.Fatalf("start.sh failed when br0 has no IPv4: %v %s", err, out)
 	}
-	// Wait until start.sh has entered the br0 wait loop (waitfile exists, lock released).
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("lite start.sh blocked caller for %v waiting for br0 IPv4", elapsed)
+	}
+	// Wait until background --wait-lan has started (waitfile exists, lock released).
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
 		if _, err := os.Stat(filepath.Join(dir, "dropbear-lite-wait")); err == nil {
 			break
@@ -281,10 +296,13 @@ func TestLiteSSHStopCancelsWaitingStartWithoutResurrection(t *testing.T) {
 	if out, err := stopCmd.CombinedOutput(); err != nil {
 		t.Fatalf("stop.sh failed: %v %s", err, out)
 	}
-	// Now br0 receives an IP after stop.sh succeeded; cancelled start.sh must NOT launch Dropbear.
+	// Now br0 receives an IP after stop.sh succeeded; cancelled waiter must NOT launch Dropbear.
 	writeFile("addresses", " inet addr:10.10.1.50\n")
-	if err := startCmd.Wait(); err != nil {
-		t.Fatalf("start.sh exited with error after stop cancellation: %v", err)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		if matches, _ := filepath.Glob(filepath.Join(dir, "waiter.*.alive")); len(matches) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "launches")); err == nil && len(b) > 0 {
 		t.Fatalf("dropbear resurrected after stop.sh: %s", b)
@@ -321,14 +339,17 @@ func TestSR6105PinnedRestoreAndRescueBlockMismatchedE2631AndUnknownBoard(t *test
 		}
 	}
 
-	// 2. Pinned sr6105 RescuePlugins on E2631 or unrecognized E1630A must fail closed.
+	// 2. Pinned shared-board RescuePlugins must fail closed in BOTH directions
+	//    (sr6105 on E2631, e2631 on SR6105, and unrecognized E1630A).
 	for _, tc := range []struct {
 		name      string
+		profileID string
 		boardtype string
 		devInfo   string
 	}{
-		{"real_e2631_on_shared_e1630", "type : E1630\n", `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXHN E2631"/></Row></Tbl>`},
-		{"unknown_board_e1630a", "type : E1630A\n", ""},
+		{"pinned_sr6105_on_e2631", "sr6105", "type : E1630\n", `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXHN E2631"/></Row></Tbl>`},
+		{"pinned_e2631_on_sr6105", "e2631", "type : E1630\n", `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXSLC SR6105"/></Row></Tbl>`},
+		{"unknown_board_e1630a", "sr6105", "type : E1630A\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := false
@@ -345,7 +366,7 @@ func TestSR6105PinnedRestoreAndRescueBlockMismatchedE2631AndUnknownBoard(t *test
 			}}
 			_, err := RescuePlugins(context.Background(), Request{
 				Host:      "router.test",
-				ProfileID: "sr6105",
+				ProfileID: tc.profileID,
 			}, Deps{
 				OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
 			}, PluginDisableAll, nil)
@@ -357,6 +378,36 @@ func TestSR6105PinnedRestoreAndRescueBlockMismatchedE2631AndUnknownBoard(t *test
 			}
 		})
 	}
+
+	// 3. Pinned sr6105 RestoreStock must still verify DevInfo when boardtype read fails.
+	t.Run("restore_rejects_devinfo_mismatch_when_boardtype_fails", func(t *testing.T) {
+		mutated := false
+		tr := scriptedRescue{run: func(cmd string) (string, int) {
+			switch {
+			case strings.Contains(cmd, "boardtype"):
+				return "", 1
+			case strings.Contains(cmd, "sendcmd 1 DB p DevInfo"):
+				return `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXHN E2631"/></Row></Tbl>`, 0
+			default:
+				mutated = true
+				return "", 0
+			}
+		}}
+		_, err := RestoreStock(context.Background(), Request{
+			Host:      "192.168.5.1",
+			ProfileID: "sr6105",
+			WorkDir:   t.TempDir(),
+		}, Deps{
+			OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
+			Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+		}, RestoreOptions{Tier: RestoreStandard}, nil)
+		if err == nil || !strings.Contains(err.Error(), "e2631") {
+			t.Fatalf("RestoreStock(boardtype fail on E2631) err=%v, want e2631 mismatch rejection", err)
+		}
+		if mutated {
+			t.Fatal("RestoreStock mutated device despite DevInfo mismatch")
+		}
+	})
 }
 
 func TestLiteSSHFastPathUpgradesLegacyStartScriptMissingWatchLAN(t *testing.T) {

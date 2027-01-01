@@ -11,9 +11,12 @@ export function formatMeshSpeed(mbps?: number): string {
   return `${Math.round(mbps)}M`
 }
 
-export function formatMeshBackhaul(node: Pick<MeshNode, 'online' | 'backhaul' | 'port_label' | 'interface' | 'band' | 'rssi_dbm' | 'link_mbps' | 'model' | 'name'>): string {
+export function formatMeshBackhaul(node: Pick<MeshNode, 'online' | 'stock_offline' | 'backhaul' | 'port_label' | 'interface' | 'band' | 'rssi_dbm' | 'link_mbps' | 'model' | 'name'>): string {
   if (!node.online) {
     return node.model && node.model !== node.name ? `已离线 · ${node.model}` : '已离线'
+  }
+  if (node.stock_offline) {
+    return '原厂 Mesh 离线 · 仅网络连通'
   }
   const rate = formatMeshSpeed(node.link_mbps)
   if (node.backhaul === 'wireless') {
@@ -34,7 +37,11 @@ export function formatMeshBackhaul(node: Pick<MeshNode, 'online' | 'backhaul' | 
 
 export function formatMeshSummary(mesh?: MeshTopology): { text: string; tone: 'ok' | 'warn' | 'muted' } {
   if (!mesh || !mesh.total_count) return { text: '', tone: 'muted' }
+  const stockOffline = (mesh.nodes ?? []).filter((n) => n.online && n.stock_offline).length
   if (mesh.online_count === mesh.total_count) {
+    if (stockOffline > 0) {
+      return { text: `${stockOffline} 台原厂离线`, tone: 'warn' }
+    }
     return { text: `${mesh.online_count} 台在线`, tone: 'ok' }
   }
   return { text: `${mesh.online_count}/${mesh.total_count} 在线`, tone: 'warn' }

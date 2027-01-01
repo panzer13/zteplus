@@ -427,22 +427,26 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				return profile, false, liveFW, err
 			}
 		}
-		if !isAutoProfileID(req.ProfileID) && liveBT != "" {
-			if matched, ok := ztecfg.ProfileByBoardOrModel("", liveBT); ok {
-				if !profile.AcceptsBoardType(liveBT) {
-					return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 属于机型档案 %s，已中止还原（未改动路由器）", profile.ID, liveBT, matched.ID)
-				}
-				if isSharedBoardType(liveBT) {
+		if !isAutoProfileID(req.ProfileID) {
+			if liveBT != "" {
+				if matched, ok := ztecfg.ProfileByBoardOrModel("", liveBT); ok {
+					if !profile.AcceptsBoardType(liveBT) {
+						return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 属于机型档案 %s，已中止还原（未改动路由器）", profile.ID, liveBT, matched.ID)
+					}
+					if isSharedBoardType(liveBT) {
+						probed, ok2 := probeTransportProfile(ctx, liveTr, liveBT)
+						if !ok2 || !strings.EqualFold(probed.ID, profile.ID) {
+							return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器实测型号为 %s（共享底板 %s），已中止还原（未改动路由器）", profile.ID, probed.ID, liveBT)
+						}
+					}
+				} else {
 					probed, ok2 := probeTransportProfile(ctx, liveTr, liveBT)
 					if !ok2 || !strings.EqualFold(probed.ID, profile.ID) {
-						return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器实测型号为 %s（共享底板 %s），已中止还原（未改动路由器）", profile.ID, probed.ID, liveBT)
+						return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 无法确认匹配该档案，已中止还原（未改动路由器）", profile.ID, liveBT)
 					}
 				}
-			} else {
-				probed, ok2 := probeTransportProfile(ctx, liveTr, liveBT)
-				if !ok2 || !strings.EqualFold(probed.ID, profile.ID) {
-					return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 无法确认匹配该档案，已中止还原（未改动路由器）", profile.ID, liveBT)
-				}
+			} else if probed, ok2 := probeTransportProfile(ctx, liveTr, ""); ok2 && !strings.EqualFold(probed.ID, profile.ID) {
+				return profile, false, liveFW, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器实测型号为 %s，已中止还原（未改动路由器）", profile.ID, probed.ID)
 			}
 		}
 		if isAutoProfileID(req.ProfileID) {
@@ -625,7 +629,11 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	}
 	defer func() { _ = tr.Close() }()
 
-	release, lockErr := acquireMaintenance(ctx, tr)
+	var lockReconnect func(context.Context) (Transport, func(), error)
+	if !telnetBootstrapped && opts.Tier != RestoreFull {
+		lockReconnect = sshMaintenanceReconnect(req, tr, deps)
+	}
+	release, lockErr := acquireMaintenanceWithReconnect(ctx, tr, lockReconnect)
 	if lockErr != nil {
 		return nil, lockErr
 	}
@@ -752,10 +760,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	// cannot re-insert rules and /var/run/zteplus is not busy at umount.
 	_ = run("执行 stop.sh", "/bin/sh "+AppDir+"/stop.sh 2>/dev/null || true")
 	_ = run("结束残留进程", stopZTEPlusProcessCmd(profile))
-	if err := deps.sleep(ctx, time.Second); err != nil {
-		return nil, err
-	}
-	if err := verifyMainStopped(ctx, tr); err != nil {
+	if err := waitMainStopped(ctx, tr, deps, ""); err != nil {
 		return nil, err
 	}
 	_ = run("停止 zteplus 服务", "if [ -x "+AppDir+"/zteplus-watchdog-cleanup.sh ]; then ZTEPLUS_RUN_DIR=/var/run/zteplus /bin/sh "+AppDir+"/zteplus-watchdog-cleanup.sh; fi")
@@ -788,7 +793,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	Emit(emit, StepVerify, TotalSteps, "防火墙链已清理", fmt.Sprintf("%d 条链", len(captureChains)), LevelInfo, 45)
 
 	// 3) tmpfs / cgroup / package directories.
-	_ = run("卸载 tmpfs", "umount /var/run/zteplus 2>/dev/null || true")
+	_ = run("卸载 tmpfs", "umount /var/run/zteplus 2>/dev/null || true; rmdir /var/run/zteplus 2>/dev/null || true")
 	_ = run("清理 cgroup", `for d in /sys/fs/cgroup/memory/zteplus-*; do [ -d "$d" ] && rmdir "$d" 2>/dev/null || true; done`)
 	if rmErr := run("删除插件目录", "rm -rf "+PkgDir+" "+AppDir); rmErr != nil {
 		res.Partial = true
@@ -1215,6 +1220,14 @@ func InspectConfigBinState(xmlDoc []byte, profile ztecfg.DeviceProfile) (cleanSt
 		}
 	}
 	return len(flags) == 0, flags
+}
+
+// IsStockUUPendingOnlyFlags reports whether the only non-clean flag on a
+// config.bin backup is "qduu_ssh" (QdUUplugindEnable=1, shared with factory
+// NetEase UU on SR7011). These backups stay selectable and migratable while
+// restore-time verification remains authoritative.
+func IsStockUUPendingOnlyFlags(flags []string) bool {
+	return len(flags) == 1 && flags[0] == "qduu_ssh"
 }
 
 func probeWebProfile(ctx context.Context, req Request, deps Deps) (ztecfg.DeviceProfile, bool) {

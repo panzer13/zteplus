@@ -30,7 +30,7 @@ import {
 import { api, useRemote } from './api'
 import { DeviceLimitsDialog, DeviceMetrics, DevicePluginActionDialog, useDeviceQoS } from './device-limits'
 import { hasLimits, rateRule, type DevicePluginAction } from './deviceLimits'
-import { resolveDeviceName } from './device-traffic'
+import { initialDeviceAliasDraft, resolveDeviceAliasPatch, resolveDeviceName } from './device-traffic'
 import { accessResult, isDNSCaptureActive, type Device, type Role, type StockAliasSyncResult } from './model'
 import { deviceConnectionType, formatDeviceLinkLabel, formatMeshSpeed } from './mesh'
 import { formatHookLabel } from './rpkg-nav'
@@ -55,6 +55,7 @@ import {
   uptime,
   useAction,
   useConsole,
+  useSpeedUnit,
   type Close,
 } from './ui'
 
@@ -229,15 +230,17 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
 }) {
   const action = useAction()
   const pauseAction = useAction()
-  const { status, notify } = useConsole()
+  const { status, reload: reloadStatus, notify } = useConsole()
   const hooks = status?.plugins?.active_hooks ?? []
   const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
-  const [alias, setAlias] = useState(device.alias || '')
-  const [syncStock, setSyncStock] = useState(stockWebReady)
+  const [initialAlias] = useState(() => initialDeviceAliasDraft(device))
+  const [alias, setAlias] = useState(initialAlias)
+  const [syncStock, setSyncStock] = useState(stockWebReady && !device.is_mesh_node)
   const [icon, setIcon] = useState(device.icon || '')
   const [role, setRole] = useState<Role>(device.role)
   const [uu, setUU] = useState(device.uu_coexist)
   const [adblockBypass, setAdblockBypass] = useState(device.adblock_bypass)
+  const [ignoreHighUpload, setIgnoreHighUpload] = useState(!!device.ignore_high_upload)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [pausePickerOpen, setPausePickerOpen] = useState(false)
   const [pauseMinutes, setPauseMinutes] = useState<number>(15)
@@ -253,6 +256,9 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
           updated = await api<Device>(`/devices/${encodeURIComponent(device.mac)}`, 'PATCH', patch)
         }
         await reload()
+        if (device.is_mesh_node && 'alias' in patch) {
+          await reloadStatus()
+        }
         if (updated?.stock_sync_ok === true) {
           notify('已保存并同步到中兴原厂')
         } else if (updated?.stock_sync_ok === false) {
@@ -264,8 +270,9 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
       undefined,
       close,
     )
-  const previewDevice: Device = { ...device, alias: alias.trim(), icon }
-  const AutoIcon = inferDeviceIcon({ ...device, alias: alias.trim(), icon: '' })
+  const aliasPreview = alias.trim() !== initialAlias ? alias.trim() : (device.alias || '')
+  const previewDevice: Device = { ...device, alias: aliasPreview, icon }
+  const AutoIcon = inferDeviceIcon({ ...device, alias: aliasPreview, icon: '' })
   return (
     <Modal title={deviceName(device)} close={close} busy={action.busy || pauseAction.busy}>
       <div class="device-identity">
@@ -447,31 +454,47 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          const nextAlias = alias.trim()
           const values = {
             role,
-            alias: nextAlias,
             icon,
             uu_coexist: role === 'direct_clean' ? uu : false,
             adblock_bypass: allowsBypassToggle ? adblockBypass : false,
           }
           const changed = names(values).filter((k) => values[k] !== (device[k] ?? ''))
           const patch: Partial<Device> & { sync_stock?: boolean } = Object.fromEntries(changed.map((k) => [k, values[k]]))
-          if (stockWebReady && syncStock && nextAlias && (changed.includes('alias') || nextAlias !== (device.stock_alias || ''))) {
-            patch.alias = nextAlias
-            patch.sync_stock = true
+          if (ignoreHighUpload !== !!device.ignore_high_upload) {
+            patch.ignore_high_upload = ignoreHighUpload
           }
+          Object.assign(
+            patch,
+            resolveDeviceAliasPatch(device, alias, {
+              initialAlias,
+              stockWebReady,
+              syncStock,
+            }),
+          )
           void save(patch)
         }}
       >
         <label>
           {t.alias}
-          <input name="alias" value={alias} onInput={(e) => setAlias(e.currentTarget.value)} placeholder={device.stock_alias || device.hostname} />
-          {!device.alias && device.stock_alias && (
-            <small class="muted">当前默认显示原厂备注「{device.stock_alias}」，留空即沿用原厂备注。</small>
-          )}
+          <input
+            name="alias"
+            value={alias}
+            onInput={(e) => setAlias(e.currentTarget.value)}
+            placeholder={device.stock_alias || device.mesh_name || device.hostname}
+          />
+          {!device.alias && device.stock_alias ? (
+            <small class="muted">已带出原厂备注「{device.stock_alias}」，可直接修改；清空保存仍沿用原厂备注。</small>
+          ) : device.alias && (device.stock_alias || device.mesh_name || device.hostname) ? (
+            <small class="muted">清空保存可恢复默认名称「{device.stock_alias || device.mesh_name || device.hostname}」。</small>
+          ) : null}
         </label>
-        {stockWebReady ? (
+        {device.is_mesh_node ? (
+          <small class="muted">
+            子路由支持只读同步原厂名称；本地修改仅在 ZTEPlus 内生效，并自动更新拓扑卡片及下挂设备的上级标签。
+          </small>
+        ) : stockWebReady ? (
           <label class="row">
             <input
               type="checkbox"
@@ -564,6 +587,11 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
             onChange={(e) => setAdblockBypass(e.currentTarget.checked)}
           />
         )}
+        <Toggle
+          label="忽略高上传提示（适用于 NAS / 网盘同步等）"
+          checked={ignoreHighUpload}
+          onChange={(e) => setIgnoreHighUpload(e.currentTarget.checked)}
+        />
         {role === 'direct_clean' && (
           <label>
             <input
@@ -600,6 +628,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
   }, [pluginActionModal, currentAction])
   const resumeAction = useAction()
   const { notify, status } = useConsole()
+  const [speedUnit] = useSpeedUnit()
   const hooks = status?.plugins?.active_hooks ?? []
   const filters = { all: t.all, online: t.online, offline: t.offline, wired: '有线', wifi: '无线', paused: '已暂停', limits: '已设上限' }
   const devices = (source.data?.devices || []).filter((d) => !d.internal)
@@ -752,8 +781,8 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
               </div>
               {rows.map((device) => {
                 const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
-                const down = !device.online ? '—' : device.rate_source ? speed(device.rx_bps || 0) : `≈${speed(device.rx_bps_est)}`
-                const up = !device.online ? '—' : `${device.rate_source ? '' : '≈'}${speed(upload(device))}`
+                const down = !device.online ? '—' : device.rate_source ? speed(device.rx_bps || 0, speedUnit) : `≈${speed(device.rx_bps_est, speedUnit)}`
+                const up = !device.online ? '—' : `${device.rate_source ? '' : '≈'}${speed(upload(device), speedUnit)}`
                 return (
                 <div
                   key={device.mac}
@@ -888,6 +917,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
       )}
       {selected && (
         <DeviceEditor
+          key={selected.mac}
           device={devices.find((d) => d.mac === selected.mac) || selected}
           close={() => edit(undefined)}
           reload={source.reload}

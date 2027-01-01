@@ -18,6 +18,9 @@ type historyBackend struct {
 
 func (b historyBackend) AdblockLogs(n int) []dnsguard.LogEntry { return b.dns.Entries(n) }
 func (b historyBackend) ClearAdblockLogs()                     { b.dns.ClearLogs() }
+func (b historyBackend) DNSAnalytics(n int) dnsguard.DNSAnalytics {
+	return b.dns.Analytics(n)
+}
 
 func TestDeviceDNSLogProjection(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -66,6 +69,18 @@ func TestDeviceDNSLogProjection(t *testing.T) {
 	read("device=", 400)
 	read("device="+first+"&device="+second, 400)
 	read("device=%zz", 400)
+	top := func() []dnsguard.DomainCount {
+		w := httptest.NewRecorder()
+		s.handleAdblockTop(w, httptest.NewRequest(http.MethodGet, "/api/v1/adblock/top", nil))
+		var data struct{ Domains []dnsguard.DomainCount }
+		if err := json.Unmarshal(w.Body.Bytes(), &data); w.Code != 200 || err != nil {
+			t.Fatal(w.Code, err)
+		}
+		return data.Domains
+	}
+	if got := top(); len(got) != 1 || got[0].Domain != "ads.example" || got[0].Count != 4 || !got[0].Last.Equal(now) {
+		t.Fatal("blocked ranking mismatch", got)
+	}
 	for _, query := range []string{"?device=" + first, "?action=blacklisted", "?device=%zz", "?limit=1"} {
 		w := httptest.NewRecorder()
 		s.handleAdblockLogsClear(w, httptest.NewRequest(http.MethodDelete, "/api/v1/adblock/logs"+query, nil))
@@ -75,7 +90,7 @@ func TestDeviceDNSLogProjection(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	s.handleAdblockLogsClear(w, httptest.NewRequest(http.MethodDelete, "/api/v1/adblock/logs", nil))
-	if w.Code != 200 || len(dns.Entries(10)) != 0 {
+	if w.Code != 200 || len(dns.Entries(10)) != 0 || len(top()) != 0 {
 		t.Fatal("global clear failed")
 	}
 }

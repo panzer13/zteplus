@@ -89,32 +89,40 @@ type UpdateCheck struct {
 
 // UpdateStatus is the GET /api/v1/system/update view.
 type UpdateStatus struct {
-	Version            string            `json:"version"`
-	Build              string            `json:"build"`
-	PackagePath        string            `json:"package_path"`
-	PackageExists      bool              `json:"package_exists"`
-	PackageSHA256      string            `json:"package_sha256,omitempty"`
-	PackageSize        int64             `json:"package_size"`
-	Backup             *UpdateBackupInfo `json:"backup,omitempty"`
-	State              UpdateState       `json:"state"`
-	Pending            bool              `json:"pending"`
-	CheckState         string            `json:"check_state,omitempty"` // unchecked | up_to_date | update_available | source_unreachable | disabled
-	LastCheckError     string            `json:"last_check_error,omitempty"`
-	LastCheck          *UpdateCheck      `json:"last_check,omitempty"`
-	ManifestURL        string            `json:"manifest_url"`
-	DefaultManifestURL string            `json:"default_manifest_url"`
-	OnlineEnabled      bool              `json:"online_enabled"`
-	AutoCheck          bool              `json:"auto_check"`
-	PreferDirect       bool              `json:"prefer_direct"`
-	ReclaimableBytes   int64             `json:"reclaimable_bytes"`
+	Version                string            `json:"version"`
+	Build                  string            `json:"build"`
+	PackagePath            string            `json:"package_path"`
+	PackageExists          bool              `json:"package_exists"`
+	PackageSHA256          string            `json:"package_sha256,omitempty"`
+	PackageSize            int64             `json:"package_size"`
+	Backup                 *UpdateBackupInfo `json:"backup,omitempty"`
+	State                  UpdateState       `json:"state"`
+	Pending                bool              `json:"pending"`
+	CheckState             string            `json:"check_state,omitempty"` // unchecked | up_to_date | update_available | source_unreachable | disabled
+	LastCheckError         string            `json:"last_check_error,omitempty"`
+	LastCheck              *UpdateCheck      `json:"last_check,omitempty"`
+	ManifestURL            string            `json:"manifest_url"`
+	DefaultManifestURL     string            `json:"default_manifest_url"`
+	OnlineEnabled          bool              `json:"online_enabled"`
+	AutoCheck              bool              `json:"auto_check"`
+	AutoUpdate             bool              `json:"auto_update"`
+	AutoUpdateTime         string            `json:"auto_update_time"`
+	AutoUpdateIntervalDays int               `json:"auto_update_interval_days"`
+	AutoUpdateWeekday      int               `json:"auto_update_weekday"`
+	PreferDirect           bool              `json:"prefer_direct"`
+	ReclaimableBytes       int64             `json:"reclaimable_bytes"`
 }
 
 // UpdateSettingsPatch is the PATCH /api/v1/system/update body.
 type UpdateSettingsPatch struct {
-	OnlineEnabled *bool   `json:"online_enabled,omitempty"`
-	AutoCheck     *bool   `json:"auto_check,omitempty"`
-	PreferDirect  *bool   `json:"prefer_direct,omitempty"`
-	ManifestURL   *string `json:"manifest_url,omitempty"`
+	OnlineEnabled          *bool   `json:"online_enabled,omitempty"`
+	AutoCheck              *bool   `json:"auto_check,omitempty"`
+	AutoUpdate             *bool   `json:"auto_update,omitempty"`
+	AutoUpdateTime         *string `json:"auto_update_time,omitempty"`
+	AutoUpdateIntervalDays *int    `json:"auto_update_interval_days,omitempty"`
+	AutoUpdateWeekday      *int    `json:"auto_update_weekday,omitempty"`
+	PreferDirect           *bool   `json:"prefer_direct,omitempty"`
+	ManifestURL            *string `json:"manifest_url,omitempty"`
 }
 
 // UpdatePreviewRequest accepts either an uploaded archive (Data/Action

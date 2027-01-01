@@ -151,4 +151,26 @@ func TestCheckAndReconcileShortCircuitOnProbeTimeout(t *testing.T) {
 			t.Fatalf("Reconcile executed %d commands after probe timeout; must not rebuild", r2.calls)
 		}
 	})
+
+	t.Run("resource_temporarily_unavailable_is_interrupted_not_missing", func(t *testing.T) {
+		lockErr := errors.New("iptables: Another app is running: Resource temporarily unavailable")
+		if !probeInterrupted(lockErr) {
+			t.Fatal("probeInterrupted must treat Resource temporarily unavailable as transient lock contention")
+		}
+		r := &stalledIPTables{stallAt: 1, err: errors.New("iptables -t nat -S PREROUTING: exit status 4: Resource temporarily unavailable")}
+		m := New(r, fakeSysctl{newFakeKernel()}, DefaultOptions())
+		m.mu.Lock()
+		m.mode = model.ModeBypass
+		m.policy.StandaloneDNS = true
+		m.mu.Unlock()
+		if err := m.Reconcile(context.Background()); err == nil {
+			t.Fatal("expected lock contention error from Reconcile")
+		}
+		if r.calls != 1 {
+			t.Fatalf("Reconcile executed %d commands on lock contention; must not rebuild", r.calls)
+		}
+		if m.Snapshot().Aborted {
+			t.Fatal("transient lock contention must not latch aborted=true")
+		}
+	})
 }

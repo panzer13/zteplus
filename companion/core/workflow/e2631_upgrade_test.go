@@ -85,7 +85,7 @@ func TestLiteJournalInterrupted(t *testing.T) {
 }
 
 func TestLiteStopUnconfirmedNeverUninstalls(t *testing.T) {
-	s := &rollbackSimShell{liteFakeShell: newLiteFakeShell(6 * 1024), failCmdSub: liteStoppedCheck}
+	s := &rollbackSimShell{liteFakeShell: newLiteFakeShell(6 * 1024), failCmdSub: liteStopCheckRunCmd()}
 	for _, p := range liteResidualFiles {
 		s.files[p] = []byte("fixture")
 	}

@@ -176,9 +176,10 @@ export const t = {
   activeLinks: '活跃连接',
   ranking: '在线设备流量',
   dailyRatio: '今日上下行比',
+  wanScopeNote: '仅统计 WAN 口外网流量（不含内网互传，含路由本机）；累计自本次开机或拨号起算（重启/重拨清零），今日按自然日保留',
   estimate: '估算',
-  estimateHelp: '无线与单设备有线口显示实时速率，含局域网流量；≈ 仅按公网活跃连接占比粗略估算，非单设备真实网速。',
-  estimateRateTitle: '仅按公网活跃连接数占比粗略估算，非该设备真实实时网速',
+  estimateHelp: '实时速率含设备之间的传输；带 ≈ 的数字是按公网连接占比估算的，仅供参考。外网与内网流量拆分见「流量监控 → 按设备累计流量」。',
+  estimateRateTitle: '该设备没有独立速率计数，此数字按公网连接占比估算，仅供参考',
   adblockProgressDefault: '正在下载、去重并写入规则…',
   roles: {
     adblock_only: '域名过滤 + 原厂直连',
@@ -217,7 +218,7 @@ export const t = {
   domain: '域名',
   action: '结果',
   clear: '清空日志',
-  clearAsk: '清空内存中的所有 DNS 查询记录？',
+  clearAsk: '清空内存中的所有 DNS 查询记录和拦截排行？',
   cleared: '日志已清空',
   actions: {
     blocked: '拦截',

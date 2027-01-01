@@ -35,7 +35,7 @@ func validOperation(kind, result string) bool {
 		return false
 	}
 	switch kind {
-	case "system.start", "automation.save", "automation.alert", "automation.sample", "automation.deliver",
+	case "system.start", "system.restart", "system.reboot", "automation.save", "automation.alert", "automation.sample", "automation.deliver",
 		"plugin.install", "plugin.update", "plugin.enable", "plugin.disable", "plugin.start", "plugin.stop", "plugin.exit",
 		"plugin.uninstall", "plugin.rollback", "plugin.disable_all", "plugin.recover", "plugin.configure",
 		"plugin.mcp", "plugin.authorize", "plugin.revoke", "plugin.trial", "plugin.confirm", "plugin.discard",

@@ -4,7 +4,7 @@ import { api, useRemote } from './api'
 import { describeAdPreset, type AdPreset } from './feed'
 import { t } from './i18n'
 import { formatRuleHint } from './model'
-import { Badge, Button, Facts, Failure, count, useAction, useConsole, type Child } from './ui'
+import { Badge, Button, Facts, Failure, Toggle, count, useAction, useConsole, type Child } from './ui'
 
 type FeedStatus = {
   merged?: number
@@ -148,12 +148,39 @@ export function OnboardingBanner() {
   )
 }
 
+const ONBOARDING_SEEN_KEY = 'zteplus_onboarding_seen'
+const AUTO_UPDATE_TIP_DISMISSED_KEY = 'zteplus_auto_update_tip_dismissed'
+
+function hasLocalFlag(key: string): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(key) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setLocalFlag(key: string) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, '1')
+  } catch {
+    /* ignore private-mode storage errors */
+  }
+}
+
 export default function OnboardingWizard({ close }: { close: () => void }) {
   const { status, reload, notify } = useConsole()
   const action = useAction()
   const [step, setStep] = useState(0)
 
   const adFeed = useRemote<FeedStatus>('/feeds/adblock')
+  const updateInfo = useRemote<{ online_enabled?: boolean; auto_update?: boolean; auto_update_time?: string }>('/system/update')
+  const isReturningUser =
+    !!status.onboarding?.completed ||
+    !!status.onboarding?.has_adblock ||
+    hasLocalFlag(ONBOARDING_SEEN_KEY) ||
+    hasLocalFlag(AUTO_UPDATE_TIP_DISMISSED_KEY)
+  const [autoUpdate, setAutoUpdate] = useState(() => !isReturningUser)
+  const autoUpdateTouched = useRef(false)
   const [presetId, setPresetId] = useState('')
   const presets = adFeed.data?.presets || []
   const installedAdPresets = new Set(
@@ -167,6 +194,19 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
     presets[0] ||
     fallbackAdPreset
   const preset = presets.find((p) => p.id === presetId) || recommendedPreset
+
+  useEffect(() => {
+    if (autoUpdateTouched.current || !updateInfo.data) return
+    if (updateInfo.data.online_enabled === false) {
+      setAutoUpdate(false)
+      return
+    }
+    if (isReturningUser) {
+      setAutoUpdate(!!updateInfo.data.auto_update)
+    } else {
+      setAutoUpdate(true)
+    }
+  }, [updateInfo.data, isReturningUser])
 
   useEffect(() => {
     if (step === 0 && presets.length && (!presetId || !presets.some((p) => p.id === presetId))) {
@@ -183,6 +223,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
   }
 
   async function dismiss() {
+    setLocalFlag(ONBOARDING_SEEN_KEY)
     try {
       await api('/system/onboarding', 'POST', { action: 'dismiss' })
     } catch {
@@ -203,7 +244,20 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
     go(1)
   }
 
-  async function finish(dest = '/') {
+  async function finish(dest = '/', saveAutoUpdate = true) {
+    setLocalFlag(ONBOARDING_SEEN_KEY)
+    if (saveAutoUpdate && updateInfo.data && updateInfo.data.online_enabled !== false) {
+      if (autoUpdate !== !!updateInfo.data.auto_update) {
+        try {
+          await api('/system/update', 'PATCH', { auto_update: autoUpdate })
+        } catch {
+          /* best-effort: never block completing onboarding */
+        }
+      }
+      if (!autoUpdate && autoUpdateTouched.current) {
+        setLocalFlag(AUTO_UPDATE_TIP_DISMISSED_KEY)
+      }
+    }
     await api('/system/onboarding', 'POST', { action: 'complete' })
     notify('快速配置已完成')
     await reload()
@@ -217,7 +271,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
   function handleDialogClose() {
     if (action.busy) return
     if (step === 1) {
-      void action.run(() => finish('/'))
+      void action.run(() => finish('/', false))
       return
     }
     void dismiss()
@@ -325,6 +379,22 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
               ['运行方式', '原厂直连（仅域名过滤）'],
             ]}
           />
+          {updateInfo.data && updateInfo.data.online_enabled !== false && (
+            <div class="inset stack tight">
+              <Toggle
+                label={`定时自动升级官方签名新版（每日 ${updateInfo.data?.auto_update_time || '04:00'}，推荐）`}
+                checked={autoUpdate}
+                disabled={action.busy}
+                onChange={(e) => {
+                  autoUpdateTouched.current = true
+                  setAutoUpdate(e.currentTarget.checked)
+                }}
+              />
+              <small class="muted">
+                仅原地切换 ZTEPlus 进程约 2–5 秒、不重启路由器、异常自动回退；随时可在「系统与维护」切回仅提醒或自定义每天 / 每周维护时段。
+              </small>
+            </div>
+          )}
           <small>完成后会自动关闭本向导，随时可在「系统与维护 → 快速引导」中重新打开。</small>
           <div class="row wrap" style={{ gap: '8px' }}>
             <Button type="button" disabled={action.busy} onClick={() => void action.run(() => finish('/dns'))}>

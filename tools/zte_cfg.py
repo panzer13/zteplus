@@ -296,6 +296,53 @@ def profile_accepts_shared_board_type(profile, board_type):
     return all(code in shared for code in codes)
 
 
+_TRAILING_TIER_MODIFIER_RE = re.compile(r"^(?:\+|(?:PRO|MAX|PLUS|ULTRA|LITE)(?:[^A-Z0-9_]|$))")
+_ZTE_SERIES_PREFIXES = ("巡天", "问天", "晴天", "星云")
+
+
+def _conflicts_series_prefix(profile, haystack):
+    display = profile.get("display_name") or ""
+    prof_series = ""
+    for s in _ZTE_SERIES_PREFIXES:
+        if s in display:
+            prof_series = s
+            break
+    if not prof_series:
+        return False
+    return any(s != prof_series and s in haystack for s in _ZTE_SERIES_PREFIXES)
+
+
+def _is_shared_board_code(code, profiles):
+    want = (code or "").strip().upper()
+    if not want:
+        return False
+    for other in profiles:
+        for shared in other.get("shared_board_types") or []:
+            if (shared or "").strip().upper() == want:
+                return True
+    return False
+
+
+def _board_type_matches_model(profile, profiles):
+    bt = (profile.get("board_type") or "").strip().upper()
+    if not bt:
+        return False
+    if not _is_shared_board_code(bt, profiles):
+        return True
+    norm_bt = bt.replace("_", "")
+    model_upper = (profile.get("model") or "").upper()
+    return any(code.replace("_", "") == norm_bt for code in _EXPLICIT_BOARD_RE.findall(model_upper))
+
+
+def _contains_marketing_token_bounded(haystack, tok):
+    pat = re.compile(rf"(?<![A-Z0-9_+]){re.escape(tok)}(?![A-Z0-9_+])")
+    for m in pat.finditer(haystack):
+        rest = haystack[m.end():].lstrip(" \t-/")
+        if not rest or not _TRAILING_TIER_MODIFIER_RE.match(rest):
+            return True
+    return False
+
+
 def profile_by_board_or_model(model="", board_type=""):
     """Match a registered profile from /proc/capability/boardtype or Web model.
 
@@ -314,11 +361,19 @@ def profile_by_board_or_model(model="", board_type=""):
         for p in profiles:
             for raw_tok in tokens_fn(p):
                 tok = (raw_tok or "").strip().upper()
-                if has_board_code and not _EXPLICIT_BOARD_RE.search(tok):
+                if not tok or len(tok) <= best_len:
                     continue
-                if tok and len(tok) > best_len and re.search(
-                    rf"(?<![A-Z0-9_]){re.escape(tok)}(?![A-Z0-9_])", haystack
-                ):
+                tok_has_board = bool(_EXPLICIT_BOARD_RE.search(tok))
+                if has_board_code and not tok_has_board:
+                    continue
+                if tok_has_board:
+                    if re.search(rf"(?<![A-Z0-9_+]){re.escape(tok)}(?![A-Z0-9_+])", haystack):
+                        best = p
+                        best_len = len(tok)
+                    continue
+                if _conflicts_series_prefix(p, haystack):
+                    continue
+                if _contains_marketing_token_bounded(haystack, tok):
                     best = p
                     best_len = len(tok)
         return best
@@ -330,6 +385,13 @@ def profile_by_board_or_model(model="", board_type=""):
         toks.extend(p.get("aliases") or [])
         return toks
 
+    def _model_primary_tokens(p):
+        toks = []
+        if _board_type_matches_model(p, profiles):
+            toks.append(p["board_type"])
+        toks.extend(p.get("aliases") or [])
+        return toks
+
     def _model_tokens(p):
         return (p.get("model") or "").split("/")
 
@@ -337,18 +399,21 @@ def profile_by_board_or_model(model="", board_type=""):
         hit = _match_longest(board_upper, _board_tokens)
         if hit is not None:
             if model_upper:
-                model_hit = _match_longest(model_upper, _board_tokens)
-                if (
-                    model_hit is not None
-                    and model_hit["id"].lower() != hit["id"].lower()
-                    and profile_accepts_shared_board_type(model_hit, board_type)
-                ):
-                    return model_hit
+                model_hit = _match_longest(model_upper, _model_primary_tokens)
+                if model_hit is not None:
+                    if (
+                        model_hit["id"].lower() != hit["id"].lower()
+                        and profile_accepts_shared_board_type(model_hit, board_type)
+                    ):
+                        return model_hit
+                    return hit
+                if _is_shared_board_code(hit.get("board_type"), profiles) and _EXPLICIT_BOARD_RE.search(model_upper):
+                    return None
             return hit
         if _EXPLICIT_BOARD_RE.search(board_upper):
             return None
     if model_upper:
-        hit = _match_longest(model_upper, _board_tokens)
+        hit = _match_longest(model_upper, _model_primary_tokens)
         if hit is not None or _EXPLICIT_BOARD_RE.search(model_upper):
             return hit
         hit = _match_longest(model_upper, _model_tokens)
@@ -398,7 +463,7 @@ def profile_accepts_shared_devinfo(profile, devinfo_value):
         tok = (raw_tok or "").strip().upper()
         if not tok:
             continue
-        pat = rf"(?<![A-Z0-9_]){re.escape(tok)}(?![A-Z0-9_])"
+        pat = rf"(?<![A-Z0-9_+]){re.escape(tok)}(?![A-Z0-9_+])"
         new_rem, count = re.subn(pat, " ", remainder)
         if count > 0:
             matched_tok = True

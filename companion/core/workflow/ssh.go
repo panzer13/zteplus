@@ -177,6 +177,11 @@ func inspectSSHStartupWithOptions(ctx context.Context, tr Transport, profile zte
 	}
 	rows, err := readPluginInfoRows(ctx, tr)
 	if err != nil {
+		if strings.Contains(err.Error(), "table(PluginInfo) not find") {
+			minimum := firstNonEmpty(profile.FirmwareMin, FirmwareMin)
+			return s, fmt.Errorf("workflow: 当前固件未内置原厂 PluginInfo 插件自启表，无法固化 SSH（%s 需先升级至 %s 及以上原厂固件）: %w",
+				firstNonEmpty(profile.DisplayName, profile.ID), minimum, err)
+		}
 		return s, fmt.Errorf("workflow: 无法读取 PluginInfo，拒绝继续: %w", err)
 	}
 	row, err := resolvePluginRow(rows, "ssh32")
@@ -317,6 +322,13 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			if isAutoProfileID(req.ProfileID) || detected.UsesQDUUAutostart() || detected.StaticDropbearARM64 {
 				profile = detected
 			}
+		}
+	}
+	if backup != nil && backup.Firmware != "" {
+		minimum := firstNonEmpty(profile.FirmwareMin, FirmwareMin)
+		if !ztecfg.FirmwareSupported(backup.Firmware, minimum) {
+			return nil, fmt.Errorf("workflow: 当前固件 %s 低于 %s 支持的最低版本 %s，请先在原厂后台升级原厂固件后再固化 SSH",
+				backup.Firmware, firstNonEmpty(profile.DisplayName, profile.ID), minimum)
 		}
 	}
 

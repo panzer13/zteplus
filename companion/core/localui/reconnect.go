@@ -80,7 +80,19 @@ func (s *server) changePath() string {
 // decoding and before any router mutation or host-key reset.
 // Any leftover marker from a previous run is atomically replaced; active
 // concurrency is already guarded by s.setRunning(true).
+func (s *server) beginChangeForRequest(w http.ResponseWriter, r *http.Request, req workflow.Request, action string) (string, bool) {
+	if err := s.unregisteredWriteError(r, req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return "", false
+	}
+	return s.beginChange(w, req, action)
+}
+
 func (s *server) beginChange(w http.ResponseWriter, req workflow.Request, action string) (string, bool) {
+	if err := s.unregisteredAutoError(req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return "", false
+	}
 	// A pinned profile can reject an unsupported operation before any
 	// possible mutation. Avoid turning that validation error into a marker.
 	if p, ok := ztecfg.ProfileByID(req.ProfileID); ok && req.ProfileID != "" {

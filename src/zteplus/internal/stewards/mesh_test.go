@@ -388,3 +388,112 @@ func TestMeshObserverMissingTopologyKeepsDisabledBackoff(t *testing.T) {
 		t.Fatalf("expected refresh after 60s, calls=%d", calls)
 	}
 }
+
+func TestParseMeshTopologyWithP1905AndLaninfoAliases(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	cfgXML := `<Tbl name="MultiAPCfg" RowCount="1"><Row No="0"><DM name="Enable" val="1"/><DM name="Mode" val="2"/></Row></Tbl>`
+	p1905XML := `<Tbl name="P1905DeviceInfo" RowCount="3">
+		<Row No="0">
+			<DM name="MacAddr" val="AA:BB:CC:00:00:01"/>
+			<DM name="ModelName" val="ZXSLC SR7310"/>
+			<DM name="Friendlyname" val="问天BE6800 Pro+"/>
+			<DM name="Active" val="1"/>
+		</Row>
+		<Row No="1">
+			<DM name="MacAddr" val="AA:BB:CC:00:00:02"/>
+			<DM name="ModelName" val="ZXSLC SR7011"/>
+			<DM name="Friendlyname" val="巡天BE3600 Pro"/>
+			<DM name="Active" val="1"/>
+		</Row>
+		<Row No="2">
+			<DM name="MacAddr" val="AA:BB:CC:00:00:03"/>
+			<DM name="ModelName" val="ZXSLC SR7100"/>
+			<DM name="Friendlyname" val="巡天BE5100"/>
+			<DM name="Active" val="1"/>
+		</Row>
+	</Tbl>`
+	p1905AliasXML := `<Tbl name="P1905DeviceAlias" RowCount="2">
+		<Row No="0">
+			<DM name="InstIdentity" val="aa:bb:cc:00:00:01"/>
+			<DM name="Alias" val="卧室子路由"/>
+		</Row>
+		<Row No="1">
+			<DM name="MacAddr" val="aa:bb:cc:00:00:03"/>
+			<DM name="Alias" val="null"/>
+		</Row>
+	</Tbl>`
+	lanXML := `<Tbl name="LaninfoDev" RowCount="4">
+		<Row No="0">
+			<DM name="MACAddress" val="aa:bb:cc:00:00:01"/>
+			<DM name="IPAddress" val="192.168.5.20"/>
+			<DM name="Active" val="1"/>
+			<DM name="DevMeshType" val="2"/>
+			<DM name="InterfaceType" val="1"/>
+			<DM name="Interface" val="eth4"/>
+			<DM name="AliasName" val="旧名字"/>
+		</Row>
+		<Row No="1">
+			<DM name="MACAddress" val="aa:bb:cc:00:00:02"/>
+			<DM name="IPAddress" val="192.168.5.21"/>
+			<DM name="Active" val="1"/>
+			<DM name="DevMeshType" val="2"/>
+			<DM name="InterfaceType" val="2"/>
+			<DM name="Band" val="5G"/>
+			<DM name="ParentDeviceMac" val="aa:bb:cc:00:00:01"/>
+			<DM name="AliasName" val="书房节点"/>
+		</Row>
+		<Row No="2">
+			<DM name="MACAddress" val="aa:bb:cc:00:00:03"/>
+			<DM name="IPAddress" val="192.168.5.22"/>
+			<DM name="Active" val="1"/>
+			<DM name="DevMeshType" val="2"/>
+			<DM name="InterfaceType" val="1"/>
+			<DM name="DevName" val="巡天BE5100"/>
+		</Row>
+		<Row No="3">
+			<DM name="MACAddress" val="11:22:33:44:55:66"/>
+			<DM name="IPAddress" val="192.168.5.88"/>
+			<DM name="Active" val="1"/>
+			<DM name="DevMeshType" val="3"/>
+			<DM name="ParentDeviceMac" val="aa:bb:cc:00:00:01"/>
+			<DM name="Band" val="5G"/>
+		</Row>
+	</Tbl>`
+
+	topo := ParseMeshTopologyWithAliases(cfgXML, p1905XML, p1905AliasXML, lanXML, now)
+	if topo == nil || len(topo.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes, got %+v", topo)
+	}
+	byMAC := map[string]model.MeshNode{}
+	for _, n := range topo.Nodes {
+		byMAC[n.MAC] = n
+	}
+	// Node 1: P1905DeviceAlias wins over LaninfoDev.AliasName and Friendlyname.
+	if n := byMAC["aa:bb:cc:00:00:01"]; n.Name != "卧室子路由" || n.StockName != "卧室子路由" || n.StockAlias != "卧室子路由" {
+		t.Fatalf("node1 mismatch: %+v", n)
+	}
+	// Node 2: falls back to LaninfoDev.AliasName and inherits 2-hop ParentName from node 1's alias.
+	if n := byMAC["aa:bb:cc:00:00:02"]; n.Name != "书房节点" || n.StockName != "书房节点" || n.StockAlias != "书房节点" || n.ParentName != "卧室子路由" || n.Hops != 2 {
+		t.Fatalf("node2 mismatch: %+v", n)
+	}
+	// Node 3: placeholder "null" ignored and factory DevName matching Friendlyname does not forge StockAlias.
+	if n := byMAC["aa:bb:cc:00:00:03"]; n.Name != "巡天BE5100" || n.StockName != "巡天BE5100" || n.StockAlias != "" {
+		t.Fatalf("node3 mismatch: %+v", n)
+	}
+
+	nodeNames := map[string]string{}
+	nodeStockAliases := map[string]string{}
+	for _, n := range topo.Nodes {
+		nodeNames[n.MAC] = n.Name
+		if n.StockAlias != "" {
+			nodeStockAliases[n.MAC] = n.StockAlias
+		}
+	}
+	links := ParseLaninfoDeviceLinksWithAliases(lanXML, nodeNames, nodeStockAliases, now)
+	if m := links["aa:bb:cc:00:00:01"]; !m.IsMeshNode || m.StockAlias != "卧室子路由" || m.MeshName != "卧室子路由" {
+		t.Fatalf("node1 link meta mismatch: %+v", m)
+	}
+	if m := links["11:22:33:44:55:66"]; m.MeshParent != "卧室子路由" || m.MeshParentMAC != "aa:bb:cc:00:00:01" {
+		t.Fatalf("client link meta should inherit stock node alias, got %+v", m)
+	}
+}

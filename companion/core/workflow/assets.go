@@ -122,8 +122,10 @@ func controlFile(pluginID, version, vendor string) []byte {
 
 // startWrapper is the PluginInfo autostart wrapper.
 //
-// Red line: it must only exec the real script in the host mount namespace
-// (StartMode=1); it never contains a self-execing loop.
+// Red line: it must detach init.sh in the host mount namespace (StartMode=1)
+// and exit 0 immediately so stock pluginmgr / /bin/pc (single-threaded
+// LXCPcStartProgram) never blocks wlan_config, accwebdm or ppp_mgr during boot;
+// it never contains a self-execing loop.
 func startWrapper(pluginID string) []byte {
 	switch pluginID {
 	case "ssh32":
@@ -135,10 +137,21 @@ func startWrapper(pluginID string) []byte {
 			"# 4B8 PluginInfo autostart wrapper for /Plugin/apps/zteplus\n" +
 			"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
 			"APP_DIR=/Plugin/apps/zteplus\n" +
+			"BB=/lxc/lxclower/bin/busybox\n" +
 			"[ -d /var/log ] || mkdir -p /var/log\n" +
 			"echo \"[$(date)] zteplus-wrapper: invoked pid=$$ ppid=$PPID " +
 			"mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)\" >> /var/log/zteplus-boot.log\n" +
-			"exec /bin/sh \"$APP_DIR/init.sh\" </dev/null >/dev/null 2>&1\n")
+			"if [ -x \"$BB\" ] && \"$BB\" pgrep -f \"$APP_DIR/init.sh\" >/dev/null 2>&1; then\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ -x \"$BB\" ] && \"$BB\" setsid /bin/sh -c ':' >/dev/null 2>&1; then\n" +
+			"  \"$BB\" setsid /bin/sh \"$APP_DIR/init.sh\" </dev/null >/dev/null 2>&1 &\n" +
+			"elif command -v setsid >/dev/null 2>&1; then\n" +
+			"  setsid /bin/sh \"$APP_DIR/init.sh\" </dev/null >/dev/null 2>&1 &\n" +
+			"else\n" +
+			"  /bin/sh \"$APP_DIR/init.sh\" </dev/null >/dev/null 2>&1 &\n" +
+			"fi\n" +
+			"exit 0\n")
 	}
 }
 
@@ -157,6 +170,7 @@ func stopWrapper(pluginID string) []byte {
 		"if [ -x \"$APP_DIR/zteplus-watchdog-cleanup.sh\" ]; then\n" +
 		"  /bin/sh \"$APP_DIR/zteplus-watchdog-cleanup.sh\"\n" +
 		"fi\n" +
+		"\"$BUSYBOX\" pkill -f '/Plugin/apps/zteplus/[i]nit\\.sh' 2>/dev/null || true\n" +
 		"\"$BUSYBOX\" pkill -f '/var/run/zteplus/bin/zteplus' 2>/dev/null || true\n" +
 		"exit 0\n")
 }

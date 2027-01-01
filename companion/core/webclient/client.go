@@ -304,6 +304,7 @@ func (c *Client) Login(ctx context.Context, password string) error {
 		form.Set("_sessionTOKEN", c.token)
 		form.Set("sessToken", c.token)
 	}
+	prevToken := c.token
 	loginResp, err := c.do(ctx, http.MethodPost, "/?_type=loginData&_tag=login_entry",
 		strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", nil)
 	if err != nil {
@@ -314,10 +315,11 @@ func (c *Client) Login(ctx context.Context, password string) error {
 	}
 	var reply map[string]any
 	body := bytes.TrimSpace(loginResp.body)
-	if len(body) > 0 && body[0] == '{' {
-		if err := json.Unmarshal(body, &reply); err != nil {
-			return fmt.Errorf("webclient: malformed login reply: %w", err)
-		}
+	if len(body) == 0 || body[0] != '{' {
+		return fmt.Errorf("%w: unexpected login reply: %s", ErrLoginRejected, snippet(body))
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return fmt.Errorf("webclient: malformed login reply: %w", err)
 	}
 	// Success is judged on the login reply alone. The pre-login session token
 	// from login_token_json is not evidence of authentication.
@@ -325,7 +327,7 @@ func (c *Client) Login(ctx context.Context, password string) error {
 	needRefresh, _ := reply["login_need_refresh"].(bool)
 	errType, _ := reply["loginErrType"].(string)
 	errMsg, _ := reply["loginErrMsg"].(string)
-	if issued != "" {
+	if issued != "" && c.token == prevToken {
 		c.token = issued
 	}
 	if strings.EqualFold(strings.TrimSpace(errType), "e_exceed_max_user_preempt") {
@@ -335,18 +337,86 @@ func (c *Client) Login(ctx context.Context, password string) error {
 		c.logged = true
 		return nil
 	}
-	if strings.TrimSpace(errMsg) != "" && !needRefresh {
-		return fmt.Errorf("%w: %s", ErrLoginRejected, errMsg)
+	// Error fields always win even if the firmware also sets login_need_refresh=true
+	// (e.g., wrong password, account lockout, captcha, or session conflict).
+	if reason := loginReplyError(reply, errMsg, errType); reason != "" {
+		return fmt.Errorf("%w: %s", ErrLoginRejected, reason)
 	}
 	if issued == "" && !needRefresh {
-		msg := errMsg
-		if msg == "" {
-			msg = "no session token issued"
-		}
-		return fmt.Errorf("%w: %s", ErrLoginRejected, msg)
+		return fmt.Errorf("%w: no session token issued", ErrLoginRejected)
+	}
+	if needRefresh {
+		// ZTE 4B8 rotates x_xsrf_token after login_need_refresh; mirror the
+		// stock UI's post-login vue_userif_data GET so immediate POSTs never
+		// hit stale token rejections or HTML login redirects.
+		_, _ = c.do(ctx, http.MethodGet, "/?_type=hiddenData&_tag=vue_userif_data", nil, "", nil)
 	}
 	c.logged = true
 	return nil
+}
+
+func loginReplyError(reply map[string]any, errMsg, errType string) string {
+	msg := strings.TrimSpace(errMsg)
+	typ := strings.TrimSpace(errType)
+	lockSec := positiveIntField(reply, "lockingTime", "lockTime")
+	errCode := nonZeroCodeField(reply, "loginErrCode", "errCode")
+	var parts []string
+	if msg != "" {
+		parts = append(parts, msg)
+	}
+	if typ != "" && !strings.EqualFold(typ, msg) {
+		parts = append(parts, typ)
+	}
+	if errCode != "" {
+		parts = append(parts, "code="+errCode)
+	}
+	if lockSec > 0 {
+		parts = append(parts, fmt.Sprintf("登录尝试过多已锁定 %d 秒", lockSec))
+	}
+	return strings.Join(parts, " / ")
+}
+
+func nonZeroCodeField(reply map[string]any, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := reply[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			if v != 0 {
+				return strconv.FormatInt(int64(v), 10)
+			}
+		case string:
+			s := strings.TrimSpace(v)
+			if s != "" && s != "0" {
+				return s
+			}
+		default:
+			return fmt.Sprint(v)
+		}
+	}
+	return ""
+}
+
+func positiveIntField(reply map[string]any, keys ...string) int {
+	for _, key := range keys {
+		raw, ok := reply[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			if int(v) > 0 {
+				return int(v)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 // preemptLogin completes ZTE's two-step session preemption handshake when

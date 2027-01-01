@@ -62,14 +62,22 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 func contentType(name string) string {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
+	case ".html":
+		return "text/html; charset=utf-8"
 	case ".js", ".mjs":
 		return "text/javascript; charset=utf-8"
 	case ".css":
 		return "text/css; charset=utf-8"
 	case ".svg":
 		return "image/svg+xml"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
 	case ".json":
 		return "application/json; charset=utf-8"
+	case ".webmanifest":
+		return "application/manifest+json; charset=utf-8"
 	case ".wasm":
 		return "application/wasm"
 	case ".woff2":

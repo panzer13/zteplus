@@ -364,3 +364,76 @@ func TestIPv6GuardInsertsBeforeFWForwardAndRelocatesLegacy(t *testing.T) {
 		t.Fatalf("legacy jump not relocated before fwforward: count=%d allow=%d fw=%d rules=%v", count, idxAllow, idxFW, fwd)
 	}
 }
+
+func TestIPv6GuardReconcileRecoversLostRulesAndTracksErrors(t *testing.T) {
+	f := newCmdFake()
+	f.tables["filter"]["FORWARD"] = [][]string{
+		{"-j", "IsolateLocalForward"},
+		{"-j", "fwforward"},
+	}
+	g := NewIPv6Guard(f)
+	ctx := context.Background()
+	rules := []config.IPv6Rule{
+		{ID: "nas", Name: "NAS", Suffix: "::abcd:1234", Ports: []int{443, 8443}, Proto: "both", Enabled: true},
+	}
+
+	// No enabled rules -> Reconcile is a no-op without touching ip6tables.
+	repaired, err := g.Reconcile(ctx, []config.IPv6Rule{{ID: "off", Suffix: "::1", Ports: []int{80}, Proto: "tcp", Enabled: false}})
+	if err != nil || repaired {
+		t.Fatalf("disabled-only Reconcile = (%v, %v), want (false, nil)", repaired, err)
+	}
+
+	// First Reconcile when startup Apply was missed / chain absent -> repairs and marks active.
+	repaired, err = g.Reconcile(ctx, rules)
+	if err != nil || !repaired || !g.Installed() || g.LastError() != "" {
+		t.Fatalf("initial Reconcile = (%v, %v) installed=%v lastErr=%q", repaired, err, g.Installed(), g.LastError())
+	}
+
+	// Second Reconcile when intact -> clean no-op (repaired=false).
+	repaired, err = g.Reconcile(ctx, rules)
+	if err != nil || repaired {
+		t.Fatalf("intact Reconcile = (%v, %v), want (false, nil)", repaired, err)
+	}
+
+	// Simulate PPPoE redial wiping the FORWARD jump and ZTEPLUS_IPV6_ALLOW chain.
+	f.mu.Lock()
+	f.tables["filter"]["FORWARD"] = [][]string{
+		{"-j", "IsolateLocalForward"},
+		{"-j", "fwforward"},
+	}
+	delete(f.tables["filter"], IPv6Chain)
+	f.mu.Unlock()
+
+	repaired, err = g.Reconcile(ctx, rules)
+	if err != nil || !repaired || !g.Installed() {
+		t.Fatalf("post-redial Reconcile = (%v, %v) installed=%v", repaired, err, g.Installed())
+	}
+	if len(f.rules(IPv6Chain)) != 2 {
+		t.Fatalf("expected 2 restored rules in %s, got %v", IPv6Chain, f.rules(IPv6Chain))
+	}
+
+	// Simulate ip6tables failure -> records LastError and clears Installed.
+	failG := NewIPv6Guard(&failingCmdRunner{err: context.DeadlineExceeded})
+	if repaired, err := failG.Reconcile(ctx, rules); err == nil || repaired {
+		t.Fatalf("failing Reconcile = (%v, %v), want error", repaired, err)
+	}
+	if failG.Installed() || failG.LastError() == "" {
+		t.Fatalf("expected installed=false and non-empty lastErr, got installed=%v lastErr=%q", failG.Installed(), failG.LastError())
+	}
+
+	// Deleting the last rule when ip6tables flush is temporarily failing must
+	// surface the error and retry flushing on the next Reconcile(nil).
+	repaired, err = g.Reconcile(ctx, nil)
+	if err != nil || !repaired || g.Installed() {
+		t.Fatalf("Reconcile(nil) after active rules = (%v, %v) installed=%v", repaired, err, g.Installed())
+	}
+	if len(f.rules(IPv6Chain)) != 0 {
+		t.Fatalf("expected %s flushed on Reconcile(nil), got %v", IPv6Chain, f.rules(IPv6Chain))
+	}
+}
+
+type failingCmdRunner struct{ err error }
+
+func (r *failingCmdRunner) Run(context.Context, string, ...string) ([]byte, []byte, error) {
+	return nil, []byte("ip6tables unavailable"), r.err
+}

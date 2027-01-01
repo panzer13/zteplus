@@ -157,6 +157,47 @@ trim_log "$LOG"
 
 log "runtime dir ready: $RUN_DIR ($($BB df -k "$RUN_DIR" 2>/dev/null | $BB awk 'END{print}' | $BB awk '{print $2" KiB total"}'))"
 
+# Single-instance guard: prevent concurrent StartCMD invocations from racing on
+# DAEMON.tmp or triggering watchdog cleanup from a losing duplicate shell.
+LOCK_DIR="$RUN_DIR/.init.lock"
+LOCK_OWNED=0
+acquire_init_lock() {
+  _tries=0
+  while ! $BB mkdir "$LOCK_DIR" 2>/dev/null; do
+    _lpid=$($BB cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    case "$_lpid" in
+      ''|*[!0-9]*)
+        _tries=$((_tries + 1))
+        if [ "$_tries" -ge 3 ]; then
+          $BB rm -rf "$LOCK_DIR" 2>/dev/null || true
+          [ "$_tries" -ge 4 ] && return 1
+        else
+          $BB sleep 1 2>/dev/null || sleep 1
+        fi
+        ;;
+      *)
+        if [ -d /proc ]; then
+          if [ -d "/proc/$_lpid" ] && $BB grep -aq "init.sh" "/proc/$_lpid/cmdline" 2>/dev/null; then
+            log "another init instance (pid $_lpid) is active; exiting"
+            return 1
+          fi
+        elif kill -0 "$_lpid" 2>/dev/null; then
+          log "another init instance (pid $_lpid) is active; exiting"
+          return 1
+        fi
+        $BB rm -rf "$LOCK_DIR" 2>/dev/null || true
+        _tries=$((_tries + 1))
+        [ "$_tries" -ge 3 ] && return 1
+        ;;
+    esac
+  done
+  printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+  LOCK_OWNED=1
+  return 0
+}
+acquire_init_lock || exit 0
+trap 'if [ "$LOCK_OWNED" -eq 1 ]; then $BB rm -rf "$LOCK_DIR" 2>/dev/null || true; fi' EXIT HUP INT TERM
+
 # ---------------------------------------------------------------------------
 # 2. SHA-256 verification helpers (ROM sha256sum -> Direct-ELF zteplus --sha256 -> ROM md5sum)
 # ---------------------------------------------------------------------------
@@ -464,11 +505,14 @@ fi
 # ---------------------------------------------------------------------------
 cleanup() {
   rc=$?
-  log "exit rc=$rc; running emergency cleanup"
-  # Run via /bin/sh so cleanup still happens if the +x bit was lost.
-  if [ -f "$APP_DIR/zteplus-watchdog-cleanup.sh" ]; then
-    ZTEPLUS_RUN_DIR="$RUN_DIR" /bin/sh "$APP_DIR/zteplus-watchdog-cleanup.sh" >>"$LOG" 2>&1 || \
-      log "watchdog cleanup returned non-zero"
+  if [ "$LOCK_OWNED" -eq 1 ]; then
+    log "exit rc=$rc; running emergency cleanup"
+    # Run via /bin/sh so cleanup still happens if the +x bit was lost.
+    if [ -f "$APP_DIR/zteplus-watchdog-cleanup.sh" ]; then
+      ZTEPLUS_RUN_DIR="$RUN_DIR" /bin/sh "$APP_DIR/zteplus-watchdog-cleanup.sh" >>"$LOG" 2>&1 || \
+        log "watchdog cleanup returned non-zero"
+    fi
+    $BB rm -rf "$LOCK_DIR" 2>/dev/null || true
   fi
   exit "$rc"
 }

@@ -224,6 +224,8 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 
 ## 致谢与支持
 
+> 感谢每一位以任何形式参与 ZTEPlus 建设的人，无论你的名字是否出现在贡献者列表中，你都是这个开源生态的一部分。
+
 衷心感谢每一位 [**代码贡献者**](https://github.com/MiohalationM/zteplus/graphs/contributors)、**开源插件开发者**、**提出需求建议 / 反馈问题与参与真机测试的社区朋友**、底层开源项目以及每一位**自愿赞赏支持者**——查看完整 [**致谢与赞赏名单**](docs/SPONSORS.md)。
 
 个人业余开源维护，全部功能与官方插件永久免费、无付费墙。如果 ZTEPlus 帮你省下了折腾时间，欢迎请作者喝杯咖啡，顺便帮续个 AI 订阅 ☕——微信赞赏**写备注按备注上榜，未写备注默认打码仅留末字**，详见 [**署名规则与赞赏名单**](docs/SPONSORS.md)。

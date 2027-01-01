@@ -43,25 +43,16 @@ func fromWiFiStations(in map[string]*wifi.Station) map[string]*station {
 }
 
 func (m *LinkMeter) isLANPort(name string) bool {
-	n, ok := ethIndex(name)
-	if !ok {
-		return false
-	}
-	if m.Switch != nil {
-		return m.Switch.lan&(1<<n) != 0
-	}
-	if m.wanPort != "" {
-		return name != m.wanPort
-	}
-	return n != 0
+	roles := m.Switch.rolesOrDefault(m.wanPort)
+	return roles.isLANPort(name)
 }
 
 type linkReading struct {
 	netCounters
-	iface      string
-	at         time.Time
-	hardware   bool
-	cacheEpoch uint64
+	port     portIdentity
+	at       time.Time
+	hardware bool
+	cache    portSample
 }
 
 const (
@@ -135,6 +126,7 @@ func (m *LinkMeter) Sample(devices []model.Device, cmd CommandRunner) {
 
 func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiStats map[string]map[string]*station, nets map[string]netCounters, now time.Time) {
 	next := map[string]linkReading{}
+	roles := m.Switch.rolesOrDefault(m.wanPort)
 	for i := range devices {
 		d := &devices[i]
 		d.RateSource, d.RxBps, d.TxBps = "", 0, 0
@@ -143,7 +135,7 @@ func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiSta
 			continue
 		}
 		var nc netCounters
-		var cacheEpoch uint64
+		var cacheSample portSample
 		hardware := false
 		source := "wifi"
 		if st := wifiStats[d.Interface][d.MAC]; st != nil {
@@ -152,14 +144,14 @@ func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiSta
 				continue
 			}
 			nc = st.netCounters
-		} else if m.isLANPort(d.Interface) && ports[d.Interface] == 1 {
+		} else if roles.isLANPort(d.Interface) && ports[d.Interface] == 1 {
 			if m.Switch != nil && (d.IsMeshNode || d.BehindMesh || d.ConnectionType == "wifi") {
 				continue
 			}
 			source = "port"
 			if p, ok := m.Switch.cached(d.Interface, now); ok {
-				cacheEpoch, nc, hardware = p.epoch, p.sum, true
-			} else if m.Switch != nil {
+				cacheSample, nc, hardware = p, p.sum, true
+			} else if m.Switch.hasCounters() {
 				nc, hardware = m.Switch.readSample(d.Interface, now, false)
 			}
 			if !hardware {
@@ -176,17 +168,22 @@ func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiSta
 		} else {
 			continue
 		}
-		next[d.MAC] = linkReading{nc, d.Interface, now, hardware, cacheEpoch}
+		port := roles.identity(d.Interface)
+		next[d.MAC] = linkReading{nc, port, now, hardware, cacheSample}
 		prev := m.previous[d.MAC]
 		dt := now.Sub(prev.at).Seconds()
-		if prev.iface != d.Interface || prev.hardware != hardware || prev.cacheEpoch != cacheEpoch || dt < 1 || dt > 30 || nc.Tx < prev.Tx || nc.Rx < prev.Rx {
+		if prev.port != port || prev.hardware != hardware || prev.cache.epoch != cacheSample.epoch || dt < 1 || dt > 30 || nc.Tx < prev.Tx || nc.Rx < prev.Rx {
 			continue
 		}
 		// AP TX is a client download. These counters also include local transfers.
 		rxDelta := nc.Tx - prev.Tx
 		txDelta := nc.Rx - prev.Rx
-		d.RxBps = int64(float64(rxDelta) * 8 / dt)
-		d.TxBps = int64(float64(txDelta) * 8 / dt)
+		rateDt := dt
+		if hardware && cacheSample.epoch != 0 {
+			rateDt = cacheSample.rateSeconds(prev.cache, dt)
+		}
+		d.RxBps = int64(float64(rxDelta) * 8 / rateDt)
+		d.TxBps = int64(float64(txDelta) * 8 / rateDt)
 		d.RateSource = source
 		if m.OnDelta != nil {
 			m.OnDelta(d.MAC, rxDelta, txDelta, source, now)

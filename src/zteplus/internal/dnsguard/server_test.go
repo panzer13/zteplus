@@ -2,6 +2,7 @@ package dnsguard
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -1299,5 +1300,33 @@ func TestRecentOutcomesEvidenceWindow(t *testing.T) {
 	now = now.Add(-time.Hour)
 	if n, _, _ := s.RecentOutcomes(); n != 0 {
 		t.Fatal("future samples")
+	}
+}
+
+type failingAcceptListener struct {
+	calls atomic.Int32
+}
+
+func (f *failingAcceptListener) Accept() (net.Conn, error) {
+	f.calls.Add(1)
+	return nil, errors.New("too many open files")
+}
+func (f *failingAcceptListener) Close() error { return nil }
+func (f *failingAcceptListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+}
+
+func TestServeTCPAcceptErrorBackoff(t *testing.T) {
+	s := New(Config{})
+	closed := make(chan struct{})
+	ln := &failingAcceptListener{}
+	s.wg.Add(1)
+	go s.serveTCP(ln, closed)
+	time.Sleep(80 * time.Millisecond)
+	close(closed)
+	s.wg.Wait()
+	// With 5ms -> 10ms -> 20ms -> 40ms -> 80ms backoff, 80ms must see only a handful of retries (not a tight spin).
+	if got := ln.calls.Load(); got < 2 || got > 20 {
+		t.Fatalf("serveTCP accept error retries in 80ms = %d, want bounded backoff [2..20]", got)
 	}
 }

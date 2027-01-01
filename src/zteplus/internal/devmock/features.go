@@ -84,12 +84,16 @@ func (b *Backend) UpdateStatus() server.UpdateStatus {
 		PackagePath: "/Plugin/zteplus/bin/zteplus.xz", PackageExists: true,
 		PackageSHA256: b.updatePkgSHA, PackageSize: b.updatePkgSize,
 		State: b.updateState, Pending: b.updateState.Pending,
-		ManifestURL:        b.cfg.Update.ManifestURL,
-		DefaultManifestURL: config.DefaultUpdateManifestURL,
-		OnlineEnabled:      b.cfg.Update.OnlineEnabledOrDefault(),
-		AutoCheck:          b.cfg.Update.AutoCheckOrDefault(),
-		PreferDirect:       b.cfg.Update.PreferDirectOrDefault(),
-		CheckState:         checkState,
+		ManifestURL:            b.cfg.Update.ManifestURL,
+		DefaultManifestURL:     config.DefaultUpdateManifestURL,
+		OnlineEnabled:          b.cfg.Update.OnlineEnabledOrDefault(),
+		AutoCheck:              b.cfg.Update.AutoCheckOrDefault(),
+		AutoUpdate:             b.cfg.Update.AutoUpdateOrDefault(),
+		AutoUpdateTime:         b.cfg.Update.EffectiveAutoUpdateTime(),
+		AutoUpdateIntervalDays: b.cfg.Update.EffectiveAutoUpdateIntervalDays(),
+		AutoUpdateWeekday:      b.cfg.Update.EffectiveAutoUpdateWeekday(),
+		PreferDirect:           b.cfg.Update.PreferDirectOrDefault(),
+		CheckState:             checkState,
 	}
 	if b.updateBackup != nil && b.updateBackup.Exists {
 		cp := *b.updateBackup
@@ -119,12 +123,45 @@ func (b *Backend) UpdateSettings(_ context.Context, patch server.UpdateSettingsP
 		}
 		b.cfg.Update.ManifestURL = u
 	}
+	if patch.AutoUpdateTime != nil {
+		_, _, norm, err := config.ParseAutoUpdateTime(*patch.AutoUpdateTime)
+		if err != nil {
+			b.mu.Unlock()
+			return server.UpdateStatus{}, err
+		}
+		if norm == config.DefaultAutoUpdateTime {
+			b.cfg.Update.AutoUpdateTime = ""
+		} else {
+			b.cfg.Update.AutoUpdateTime = norm
+		}
+	}
+	if patch.AutoUpdateIntervalDays != nil {
+		days, err := config.ValidateAutoUpdateIntervalDays(*patch.AutoUpdateIntervalDays)
+		if err != nil {
+			b.mu.Unlock()
+			return server.UpdateStatus{}, err
+		}
+		if days == config.DefaultAutoUpdateIntervalDays {
+			b.cfg.Update.AutoUpdateIntervalDays = 0
+		} else {
+			b.cfg.Update.AutoUpdateIntervalDays = days
+		}
+	}
+	if patch.AutoUpdateWeekday != nil {
+		wd, err := config.ValidateAutoUpdateWeekday(*patch.AutoUpdateWeekday)
+		if err != nil {
+			b.mu.Unlock()
+			return server.UpdateStatus{}, err
+		}
+		b.cfg.Update.AutoUpdateWeekday = wd
+	}
 	if patch.OnlineEnabled != nil {
 		v := *patch.OnlineEnabled
 		b.cfg.Update.OnlineEnabled = &v
 		if !v {
 			f := false
 			b.cfg.Update.AutoCheck = &f
+			b.cfg.Update.AutoUpdate = nil
 			b.updateLastCheck = nil
 		}
 	}
@@ -134,6 +171,22 @@ func (b *Backend) UpdateSettings(_ context.Context, patch server.UpdateSettingsP
 		if v && !b.cfg.Update.OnlineEnabledOrDefault() {
 			t := true
 			b.cfg.Update.OnlineEnabled = &t
+		}
+		if !v {
+			b.cfg.Update.AutoUpdate = nil
+		}
+	}
+	if patch.AutoUpdate != nil {
+		if *patch.AutoUpdate {
+			b.cfg.Update.AutoUpdate = new(true)
+			if !b.cfg.Update.OnlineEnabledOrDefault() {
+				b.cfg.Update.OnlineEnabled = new(true)
+			}
+			if !b.cfg.Update.AutoCheckOrDefault() {
+				b.cfg.Update.AutoCheck = new(true)
+			}
+		} else {
+			b.cfg.Update.AutoUpdate = nil
 		}
 	}
 	if patch.PreferDirect != nil {

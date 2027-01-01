@@ -46,7 +46,7 @@ func TestDNSAnalyticsBoundedPrivacyAndDayRoll(t *testing.T) {
 	if len(full.TopQueried) == 0 || full.TopQueried[0].Domain != "hot.example" || full.TopQueried[0].Count != 20 {
 		t.Fatalf("hot domain evicted or misranked: %+v", full.TopQueried)
 	}
-	if len(full.TopBlocked) != 1 || full.TopBlocked[0].Domain != "ads.example" || full.TopBlocked[0].Count != 10 {
+	if len(full.TopBlocked) != 1 || full.TopBlocked[0].Domain != "ads.example" || full.TopBlocked[0].Count != 10 || !full.TopBlocked[0].Last.Equal(now) {
 		t.Fatalf("unexpected top blocked: %+v", full.TopBlocked)
 	}
 	// Blocked NXDOMAIN must NOT be counted as failing!

@@ -415,7 +415,6 @@ func (a *App) diagnosticDocument(ctx context.Context, includeDoctor bool) map[st
 }
 
 func (a *App) diagnosticStatus(st model.Status, cfg config.Config) map[string]any {
-	plane := a.dp.Snapshot()
 	out := map[string]any{
 		"mode":               st.Mode,
 		"preferred_mode":     st.PreferredMode,
@@ -431,18 +430,36 @@ func (a *App) diagnosticStatus(st model.Status, cfg config.Config) map[string]an
 			"plugin_total_bytes":     st.Storage.PluginTotalBytes,
 			"plugin_installed_bytes": st.Storage.PluginInstalledBytes,
 			"runtime_free_bytes":     st.Storage.RuntimeFreeBytes,
+			"runtime_total_bytes":    st.Storage.RuntimeTotalBytes,
 		},
-		"dataplane": map[string]any{
-			"mode": plane.Mode, "applied": plane.Applied, "sec_guard": plane.SecGuard,
-			"ip_forward_owned": plane.IPForwardOwned, "aborted": plane.Aborted,
-			"last_error": scrubText(plane.LastError),
-		},
+		"dataplane":        a.diagnosticDataplane(cfg),
 		"daemon_rss_bytes": core.ProcessRSS(os.Getpid()),
 		"stewards":         st.Stewards,
 		"vendor":           a.diagnosticVendor(),
 		"active_alerts":    scrubAlerts(st.Alerts),
 	}
 	return out
+}
+
+func (a *App) diagnosticDataplane(cfg config.Config) map[string]any {
+	plane := a.dp.Snapshot()
+	dp := map[string]any{
+		"mode":                    plane.Mode,
+		"applied":                 plane.Applied,
+		"sec_guard":               plane.SecGuard,
+		"ip_forward_owned":        plane.IPForwardOwned,
+		"aborted":                 plane.Aborted,
+		"last_error":              scrubText(plane.LastError),
+		"br_iface":                cfg.Dataplane.BrIface,
+		"configured_bind_address": cfg.Dataplane.EffectiveBindAddress(),
+		"configured_lan_cidr":     cfg.Dataplane.LanCIDR,
+	}
+	if liveBind, liveCIDR, ok := a.probeLiveLAN(cfg.Dataplane.BrIface); ok {
+		dp["live_br_ip"] = liveBind
+		dp["live_br_cidr"] = liveCIDR
+		dp["live_lan_mismatch"] = liveBind != cfg.Dataplane.EffectiveBindAddress() || liveCIDR != strings.TrimSpace(cfg.Dataplane.LanCIDR)
+	}
+	return dp
 }
 
 func (a *App) diagnosticVendor() map[string]any {

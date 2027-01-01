@@ -296,6 +296,16 @@ export function dns({ path, method, query, body }: RequestData) {
         .slice(0, Number(query.get('limit')) || 100),
     }
   }
+  if (op === 'top') {
+    const top = new Map<string, Body>()
+    for (const l of logs) {
+      if (l.action !== 'blocked' && l.action !== 'blacklisted') continue
+      const row = top.get(l.domain) ?? { domain: l.domain, count: 0, last: l.time }
+      row.count++
+      top.set(l.domain, row)
+    }
+    return { domains: [...top.values()].sort((a, b) => b.count - a.count).slice(0, 50) }
+  }
   if (op === 'pause') until = now() + body.minutes * 60
   if (op === 'resume') until = 0
   if (method === 'PATCH') enabled = body.enabled ?? enabled

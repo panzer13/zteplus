@@ -54,11 +54,12 @@ type Backend struct {
 	devices map[string]*model.Device
 	order   []string
 
-	buckets    []model.TrafficBucket
-	samples    *util.Ring[model.TrafficSample]
-	devTraffic *stewards.DeviceTrafficLedger
-	wan        model.WANStatus
-	started    time.Time
+	buckets      []model.TrafficBucket
+	samples      *util.Ring[model.TrafficSample]
+	devTraffic   *stewards.DeviceTrafficLedger
+	wanBreakdown bool
+	wan          model.WANStatus
+	started      time.Time
 
 	notifications server.NotificationView
 	deliveries    *util.Ring[stewards.Delivery]
@@ -249,6 +250,13 @@ func (b *Backend) buildDeviceTraffic(now time.Time) {
 		b.devTraffic.RecordDelta("02:11:22:33:44:03", uint64(2400+dayOffset*90)*mib, uint64(45+dayOffset*3)*mib, "wifi", ts)
 		b.devTraffic.RecordDelta("02:11:22:33:44:04", uint64(950+dayOffset*30)*mib, uint64(120+dayOffset*10)*mib, "port", ts)
 		b.devTraffic.RecordDelta("02:11:22:33:44:06", uint64(180+dayOffset*10)*mib, uint64(1250+dayOffset*45)*mib, "wifi", ts)
+		// Seed an internet-only subset (85% down / 35% up) so the WAN breakdown
+		// toggle shows plausible splits in the mock console.
+		b.devTraffic.RecordWANDelta("02:11:22:33:44:01", uint64(680+dayOffset*40)*mib*85/100, uint64(95+dayOffset*5)*mib*35/100, ts)
+		b.devTraffic.RecordWANDelta("02:11:22:33:44:02", uint64(1420+dayOffset*60)*mib*85/100, uint64(310+dayOffset*20)*mib*35/100, ts)
+		b.devTraffic.RecordWANDelta("02:11:22:33:44:03", uint64(2400+dayOffset*90)*mib*85/100, uint64(45+dayOffset*3)*mib*35/100, ts)
+		b.devTraffic.RecordWANDelta("02:11:22:33:44:04", uint64(950+dayOffset*30)*mib*85/100, uint64(120+dayOffset*10)*mib*35/100, ts)
+		b.devTraffic.RecordWANDelta("02:11:22:33:44:06", uint64(180+dayOffset*10)*mib*85/100, uint64(1250+dayOffset*45)*mib*35/100, ts)
 	}
 }
 
@@ -257,13 +265,55 @@ func (b *Backend) DeviceTraffic(days int, includeDaily bool) stewards.DeviceTraf
 	b.mu.Lock()
 	ratio := b.cfg.PCDN.RatioThreshold
 	minUp := b.cfg.PCDN.MinUploadMiB
+	enabled := b.wanBreakdown
 	b.mu.Unlock()
-	return b.devTraffic.Report(days, b.Devices(), ratio, minUp, includeDaily)
+	rep := b.devTraffic.Report(days, b.Devices(), ratio, minUp, includeDaily)
+	st := stewards.WANBreakdownStatus{Enabled: enabled, Supported: true, ActiveFlows: 12}
+	if enabled {
+		st.Source = "conntrack-acct"
+	}
+	rep.WANBreakdown = &st
+	return rep
+}
+
+// WANBreakdownStatus reports the mock WAN split switch.
+func (b *Backend) WANBreakdownStatus() stewards.WANBreakdownStatus {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := stewards.WANBreakdownStatus{Enabled: b.wanBreakdown, Supported: true, ActiveFlows: 12}
+	if b.wanBreakdown {
+		st.Source = "conntrack-acct"
+	}
+	return st
+}
+
+// SetWANBreakdown toggles the mock WAN split switch.
+func (b *Backend) SetWANBreakdown(enabled bool) (stewards.WANBreakdownStatus, error) {
+	b.mu.Lock()
+	b.wanBreakdown = enabled
+	st := stewards.WANBreakdownStatus{Enabled: b.wanBreakdown, Supported: true, ActiveFlows: 12}
+	if b.wanBreakdown {
+		st.Source = "conntrack-acct"
+	}
+	b.mu.Unlock()
+	return st, nil
 }
 
 // MarkDeviceTrafficExported marks the mock traffic ledger as exported.
 func (b *Backend) MarkDeviceTrafficExported() {
 	b.devTraffic.MarkExported(b.now())
+}
+
+// ClearDeviceTraffic manually clears the mock traffic ledger, mirroring the
+// production backend's clear endpoint for the dev console.
+func (b *Backend) ClearDeviceTraffic(scope string, days int) (int, error) {
+	if scope != "wan" && scope != "all" {
+		return 0, errors.New("scope 仅支持 wan（仅外网拆分）或 all（全部累计）")
+	}
+	if days < 0 || days > 30 {
+		return 0, errors.New("days 取值 0（全部保留天数）或 1..30")
+	}
+	return b.devTraffic.ClearTraffic(scope, days), nil
 }
 
 func (b *Backend) buildHistory(now time.Time) {
@@ -776,6 +826,9 @@ func (b *Backend) UpdateDevice(mac string, patch server.DevicePatch) (model.Devi
 	}
 	if patch.AdblockBypass != nil {
 		d.AdblockBypass = *patch.AdblockBypass
+	}
+	if patch.IgnoreHighUpload != nil {
+		d.IgnoreHighUpload = *patch.IgnoreHighUpload
 	}
 	if patch.Known != nil {
 		d.Known = *patch.Known

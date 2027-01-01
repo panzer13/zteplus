@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -143,7 +144,8 @@ func TestSSH32BindsAllBr0AddressesCapped(t *testing.T) {
 func TestPluginInfoInitDoesNotInheritControlPipe(t *testing.T) {
 	dir := t.TempDir()
 	wrapper := strings.NewReplacer("/Plugin/apps/zteplus", dir, "/var/log", dir).Replace(string(startWrapper("zteplus")))
-	init := "if read -r input; then exit 2; fi\necho stdout\necho stderr >&2\n"
+	marker := filepath.Join(dir, "done")
+	init := "if read -r input; then echo bad > " + marker + "; exit 2; fi\necho stdout\necho stderr >&2\necho ok > " + marker + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "init.sh"), []byte(init), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +154,58 @@ func TestPluginInfoInitDoesNotInheritControlPipe(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("init inherited PluginInfo pipes: %q, %v", out, err)
 	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		raw, err := os.ReadFile(marker)
+		if err == nil {
+			if strings.TrimSpace(string(raw)) != "ok" {
+				t.Fatalf("init.sh inherited stdin from PluginInfo wrapper: marker=%q", string(raw))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("detached init.sh did not run after wrapper exited")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPluginInfoStartWrapperReturnsImmediately(t *testing.T) {
+	dir := t.TempDir()
+	wrapper := strings.NewReplacer("/Plugin/apps/zteplus", dir, "/var/log", dir).Replace(string(startWrapper("zteplus")))
+	pidFile := filepath.Join(dir, "init.pid")
+	init := "echo $$ > " + pidFile + "\nsleep 30\n"
+	if err := os.WriteFile(filepath.Join(dir, "init.sh"), []byte(init), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	cmd := exec.Command("/bin/sh", "-c", wrapper)
+	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatalf("startWrapper failed: out=%q err=%v", out, err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("startWrapper blocked PluginInfo caller for %v (must detach and exit 0 immediately)", elapsed)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var pid int
+	for {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && n > 0 {
+				pid = n
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("detached init.sh did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Cleanup(func() {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+		}
+	})
 }
 
 func TestSSH32UsesIPWhenIfconfigHasNoAddress(t *testing.T) {

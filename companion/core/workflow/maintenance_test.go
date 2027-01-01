@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -126,5 +129,272 @@ func TestOpenWriteTransportFailsFastOnRepeatedTelnetShellTimeout(t *testing.T) {
 	}
 	if attempts != 2 {
 		t.Fatalf("attempts = %d, want fast break at 2", attempts)
+	}
+}
+
+type hostKeyTransport struct {
+	Transport
+	fp string
+}
+
+func (h *hostKeyTransport) HostKeyFingerprint() string { return h.fp }
+
+func TestAcquireMaintenanceReconnectBehavior(t *testing.T) {
+	t.Run("reconnects with pinned host key after transport drop", func(t *testing.T) {
+		dropped := newPWFakeTransport()
+		dropped.onRun = func(cmd string) (string, string, int, error) {
+			if strings.Contains(cmd, "mkdir "+maintenancePath) {
+				return "", "", 0, nil
+			}
+			return "", "", 1, errors.New("ssh: broken pipe")
+		}
+		primary := &hostKeyTransport{Transport: dropped, fp: "SHA256:router-fp-test"}
+
+		reconnectedRemove := false
+		var seenHostKey string
+		fresh := newPWFakeTransport()
+		fresh.onRun = func(cmd string) (string, string, int, error) {
+			if strings.Contains(cmd, "rmdir "+maintenancePath) {
+				reconnectedRemove = true
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		}
+
+		deps := Deps{
+			OpenSSH: func(_ context.Context, r Request) (Transport, error) {
+				seenHostKey = r.SSHHostKey
+				return fresh, nil
+			},
+		}
+		release, err := acquireMaintenanceWithReconnect(
+			context.Background(),
+			primary,
+			sshMaintenanceReconnect(Request{Host: "192.168.5.1"}, primary, deps),
+		)
+		if err != nil {
+			t.Fatalf("acquireMaintenanceWithReconnect: %v", err)
+		}
+		release()
+		if !reconnectedRemove {
+			t.Fatal("expected maintenance lock release to reconnect and remove lock after transport drop")
+		}
+		if seenHostKey != "SHA256:router-fp-test" {
+			t.Fatalf("reconnect SSHHostKey = %q, want pinned live fingerprint", seenHostKey)
+		}
+	})
+
+	t.Run("does not reconnect when transport is alive and rmdir returns nonzero", func(t *testing.T) {
+		alive := newPWFakeTransport()
+		alive.onRun = func(cmd string) (string, string, int, error) {
+			if strings.Contains(cmd, "rmdir "+maintenancePath) {
+				return "", "", 3, nil
+			}
+			return "", "", 0, nil
+		}
+		reconnected := false
+		err := releaseMaintenance(alive, "0123456789abcdef", func(context.Context) (Transport, func(), error) {
+			reconnected = true
+			return alive, func() {}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "归属不匹配") {
+			t.Fatalf("expected ownership mismatch error, got %v", err)
+		}
+		if reconnected {
+			t.Fatal("should not reconnect when primary transport succeeded with rc!=0")
+		}
+	})
+}
+
+func TestReleaseMaintenanceOwnerTokenPreventsStealingNextLock(t *testing.T) {
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		t.Skip("requires POSIX sh")
+	}
+
+	makeShTransport := func(lockDir string, dropOnRelease bool) *pwFakeTransport {
+		sh := shEvalTransport{}
+		tr := newPWFakeTransport()
+		tr.onRun = func(cmd string) (string, string, int, error) {
+			mapped := strings.ReplaceAll(cmd, maintenancePath, lockDir)
+			out, stderr, rc, err := sh.Run(context.Background(), mapped)
+			if dropOnRelease && strings.Contains(cmd, "rmdir "+maintenancePath) {
+				return out, stderr, 1, errors.New("ssh: lost exit status after remote rmdir")
+			}
+			return out, stderr, rc, err
+		}
+		return tr
+	}
+
+	t.Run("reconnect never deletes another client's active lock", func(t *testing.T) {
+		lockDir := filepath.Join(t.TempDir(), "lock")
+		var releaseB func()
+		ownerA, err := takeMaintenance(context.Background(), makeShTransport(lockDir, false))
+		if err != nil {
+			t.Fatalf("A takeMaintenance: %v", err)
+		}
+		// Primary release actually removes A's lock on the router, then SSH
+		// drops before returning rc=0. Before A reconnects, B acquires the lock.
+		releaseErr := releaseMaintenance(makeShTransport(lockDir, true), ownerA, func(context.Context) (Transport, func(), error) {
+			var bErr error
+			releaseB, bErr = acquireMaintenance(context.Background(), makeShTransport(lockDir, false))
+			if bErr != nil {
+				return nil, nil, bErr
+			}
+			return makeShTransport(lockDir, false), func() {}, nil
+		})
+		if releaseErr == nil || !strings.Contains(releaseErr.Error(), "归属不匹配") {
+			t.Fatalf("expected ownership mismatch when B now holds the lock, got %v", releaseErr)
+		}
+		if releaseB == nil {
+			t.Fatal("B did not acquire lock")
+		}
+		defer releaseB()
+
+		// B's lock must still exist and block client C.
+		if _, err := acquireMaintenance(context.Background(), makeShTransport(lockDir, false)); err == nil {
+			t.Fatal("C acquired lock while B was still active (A's reconnect stole B's lock)")
+		}
+		releaseB()
+		if _, statErr := os.Stat(lockDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected B's release to remove lockDir, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("reconnect succeeds cleanly when dropped release already cleared lock and no one reacquired", func(t *testing.T) {
+		lockDir := filepath.Join(t.TempDir(), "lock")
+		ownerA, err := takeMaintenance(context.Background(), makeShTransport(lockDir, false))
+		if err != nil {
+			t.Fatalf("A takeMaintenance: %v", err)
+		}
+		if err := releaseMaintenance(makeShTransport(lockDir, true), ownerA, func(context.Context) (Transport, func(), error) {
+			return makeShTransport(lockDir, false), func() {}, nil
+		}); err != nil {
+			t.Fatalf("expected clean release when lock already gone, got %v", err)
+		}
+	})
+
+	t.Run("reconnect preserves legacy empty-dir lock without owner file", func(t *testing.T) {
+		lockDir := filepath.Join(t.TempDir(), "lock")
+		ownerA, err := takeMaintenance(context.Background(), makeShTransport(lockDir, false))
+		if err != nil {
+			t.Fatalf("A takeMaintenance: %v", err)
+		}
+		err = releaseMaintenance(makeShTransport(lockDir, true), ownerA, func(context.Context) (Transport, func(), error) {
+			// Simulate an older toolbox creating a bare /tmp/.zteplus-maintenance directory.
+			if mkErr := os.Mkdir(lockDir, 0o700); mkErr != nil {
+				return nil, nil, mkErr
+			}
+			return makeShTransport(lockDir, false), func() {}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "归属不匹配") {
+			t.Fatalf("expected ownership mismatch for legacy lock, got %v", err)
+		}
+		if _, statErr := os.Stat(lockDir); statErr != nil {
+			t.Fatalf("legacy lock dir was unexpectedly removed: %v", statErr)
+		}
+	})
+}
+
+func TestInstallPreflightDownloadFailureNeverAcquiresMaintenanceLock(t *testing.T) {
+	env := newTestEnv(t)
+	downloadCalls := 0
+	env.deps.DownloadArtifact = func(context.Context, string, string) ([]byte, error) {
+		downloadCalls++
+		return nil, errors.New("network unreachable")
+	}
+	_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
+		ManifestURL: "https://example.invalid/manifest.json",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "network unreachable") {
+		t.Fatalf("InstallZTEPlus err = %v, want network unreachable", err)
+	}
+	if downloadCalls == 0 {
+		t.Fatal("expected DownloadArtifact to be invoked before aborting")
+	}
+	if env.shell.wroteCommand(maintenancePath) {
+		t.Fatal("InstallZTEPlus acquired /tmp/.zteplus-maintenance before remote artifact download completed")
+	}
+}
+
+func TestInstallConcurrentInstallPreservesPeersConfigAndPluginRow(t *testing.T) {
+	for _, lateFail := range []bool{false, true} {
+		name := "commit"
+		if lateFail {
+			name = "rollback"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			a, b := newTestEnv(t), newTestEnv(t)
+			b.shell = a.shell
+			daemon, _ := installFixtures(t)
+			started := false
+			a.shell.onRun = func(cmd string) {
+				if strings.Contains(cmd, "nohup /bin/sh "+AppDir+"/start.sh") {
+					started = true
+				}
+				if strings.Contains(cmd, "pkill") {
+					started = false
+				}
+			}
+			a.deps.Probe = func(_ context.Context, _ string, port int, _ time.Duration) bool {
+				return port == ConsolePort && started && !lateFail
+			}
+			b.deps.Probe = func(_ context.Context, _ string, port int, _ time.Duration) bool {
+				return port == ConsolePort && started
+			}
+			a.deps.DownloadArtifact = func(_ context.Context, url, _ string) ([]byte, error) {
+				if strings.HasSuffix(url, "manifest.json") {
+					return []byte(`{"version":"0.4.0","files":[{"name":"zteplus.xz","kind":"zteplus","sha256":"` + strings.Repeat("a", 64) + `","url":"https://example/zteplus.xz"}]}`), nil
+				}
+				if !strings.HasSuffix(url, "zteplus.xz") {
+					return nil, errors.New("unexpected url: " + url)
+				}
+				if a.shell.wroteCommand("mkdir " + maintenancePath) {
+					t.Fatal("client A acquired maintenance lock before download completed")
+				}
+				// Client B completes a full install and writes custom config + ads
+				// while client A is still downloading outside the lock.
+				r, err := InstallZTEPlus(ctx, b.req(), b.deps, InstallOptions{ZteplusXZPath: daemon}, nil)
+				if err != nil || !r.Installed || findPluginRow(a.shell.pluginRows, "zteplus") == nil {
+					t.Fatalf("peer install B failed: %v", err)
+				}
+				a.shell.files[ConfigPath] = []byte(`{"auth":{"setup_complete":true},"review":"B"}`)
+				a.shell.files[RulesDir+"/ads.txt"] = []byte("example.invalid")
+				a.shell.uploads = nil
+				return []byte("\xfd7zXZ\x00daemon"), nil
+			}
+
+			r, err := InstallZTEPlus(ctx, a.req(), a.deps, InstallOptions{
+				ConfigMode:  "auto",
+				ManifestURL: "https://example/manifest.json",
+			}, nil)
+			if lateFail {
+				if err == nil {
+					t.Fatal("expected late readiness failure to trigger rollback")
+				}
+				if findPluginRow(a.shell.pluginRows, "zteplus") == nil {
+					t.Fatal("client A rollback deleted client B's pre-existing PluginInfo row")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("client A install failed: %v", err)
+				}
+				if !r.ConfigPreserved {
+					t.Fatal("client A did not preserve client B's config after acquiring lock")
+				}
+				if a.shell.uploadedIndex(ConfigPath) >= 0 || a.shell.uploadedIndex(RulesDir+"/ads.txt") >= 0 {
+					t.Fatal("client A overwrote client B's config.json or ads.txt")
+				}
+				if !strings.Contains(string(a.shell.files[ConfigPath]), `"review":"B"`) {
+					t.Fatalf("client B config lost: %s", string(a.shell.files[ConfigPath]))
+				}
+				if string(a.shell.files[RulesDir+"/ads.txt"]) != "example.invalid" {
+					t.Fatalf("client B ads.txt lost: %s", string(a.shell.files[RulesDir+"/ads.txt"]))
+				}
+				if _, statErr := os.Stat(filepath.Join(r.BackupDir, "zteplus-config.json.bak")); statErr != nil {
+					t.Fatalf("client A did not back up client B's config locally: %v", statErr)
+				}
+			}
+		})
 	}
 }

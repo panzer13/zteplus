@@ -6,21 +6,24 @@ import {
   ArrowUp,
   Box,
   Cable,
-  Clock3,
   ChevronRight,
+  Clock3,
   Cpu,
   Download,
   HardDrive,
   MemoryStick,
   Network,
   Router,
+  Trash2,
   TrendingUp,
 } from 'lucide-preact'
-import { exportFile, useRemote } from './api'
+import { api, exportFile, useRemote } from './api'
 import { chartScale } from './chart'
+import { chartAxisMeta, SPEED_UNITS, type SpeedUnit } from './speed-unit'
 import { DeviceList } from './devices'
 import {
-  formatDeviceUploadRatio,
+  deviceTrafficBytes,
+  formatScopeUploadRatio,
   sortDeviceTrafficItems,
   trafficSourceLabel,
   type DeviceTrafficSort,
@@ -40,7 +43,7 @@ import {
 } from './dualwan'
 import { computeMiniDeviceLimit, formatMeshBackhaul, formatMeshSummary } from './mesh'
 import { MeshNodeModal } from './mesh-modal'
-import type { DeviceTrafficReport, Rate, WANInterface } from './model'
+import type { DeviceTrafficItem, DeviceTrafficReport, Rate, WANInterface } from './model'
 import {
   formatCoverageNote,
   formatHistoryTick,
@@ -54,6 +57,7 @@ import {
   Button,
   bytes,
   Card,
+  Confirm,
   count,
   Failure,
   Link,
@@ -62,13 +66,16 @@ import {
   names,
   percent,
   Read,
+  Select,
   Selection,
   speed,
   State,
   time,
+  Toggle,
   uptime,
   useAction,
   useConsole,
+  useSpeedUnit,
 } from './ui'
 
 type History = { bucket_seconds: number; points: HistoryPoint[] | null }
@@ -81,11 +88,11 @@ export const ifaceLabel = (iface: string) =>
 type Sample = { x: number; rx_bps: number; tx_bps: number }
 type View = { samples: Sample[]; span: number; scale: number; end: number }
 
-function chartView(points: Rate[]): View {
+function chartView(points: Rate[], unit: SpeedUnit): View {
   const end = Date.parse(points[points.length - 1].time)
   const samples = points.map(p => ({ ...p, x: (Date.parse(p.time) - end) / 1000 }))
   const peak = points.reduce((max, p) => Math.max(max, p.rx_bps, p.tx_bps), 0)
-  return { samples, span: Math.max(1, -samples[0].x), scale: chartScale(peak), end }
+  return { samples, span: Math.max(1, -samples[0].x), scale: chartScale(peak, unit), end }
 }
 
 function interpolate(a: Sample, b: Sample, t: number): Sample {
@@ -221,19 +228,21 @@ function curve(data: Sample[], key: Direction, gap: number) {
 function RateChart({
   points,
   range,
+  unit,
   spansCalendarDay = false,
   seriesClasses = ['blue', 'upload'],
   seriesLabels,
 }: {
   points: Rate[]
   range: Range
+  unit: SpeedUnit
   spansCalendarDay?: boolean
   seriesClasses?: [string, string]
   seriesLabels?: [string, string]
 }) {
   const [cursor, highlight] = useState<string | null>(null)
   const index = cursor === null ? -1 : points.findIndex(p => p.time === cursor)
-  const target = useMemo(() => chartView(points), [points])
+  const target = useMemo(() => chartView(points, unit), [points, unit])
   const { samples, span, scale } = useChartView(target, range, index >= 0)
   useLayoutEffect(() => highlight(null), [range])
   const paths = useMemo(() => directions.map(key => curve(samples, key, range === 'live' ? 8 : 90)), [samples, range])
@@ -244,15 +253,15 @@ function RateChart({
   // Tick labels change once per reading, independently of the animated viewport.
   const { unitLabel, levels, ticks } = useMemo(() => {
     const { scale, end, span } = target
-    const unit = scale >= 1e9 ? 1e9 : scale >= 1e6 ? 1e6 : scale >= 1000 ? 1000 : 1
+    const { divisor, unitLabel } = chartAxisMeta(scale, unit)
     const stops = [0, 1, 2, 3, 4]
-    const levels = stops.map(n => Number(((n * scale) / unit / 4).toFixed(2)))
+    const levels = stops.map(n => Number(((n * scale) / divisor / 4).toFixed(2)))
     const ticks = stops.map(n => {
       const tick = new Date(end - span * 1000 * (1 - n / 4))
       return formatHistoryTick(tick, range, spansCalendarDay)
     })
-    return { unitLabel: speed(unit).split(' ')[1], levels, ticks }
-  }, [target, range, spansCalendarDay])
+    return { unitLabel, levels, ticks }
+  }, [target, range, spansCalendarDay, unit])
   function inspect(clientX: number, chart: HTMLElement) {
     const rect = chart.getBoundingClientRect()
     const x = ((clientX - rect.right) / rect.width) * target.span
@@ -313,11 +322,11 @@ function RateChart({
             {range === '24h' || range === 'all' || spansCalendarDay ? formatHistoryTick(new Date(focus.time), range, spansCalendarDay) : time(focus.time, false)}
             <span class={seriesClasses[0]}>
               {seriesLabels ? <b>{seriesLabels[0]}</b> : <ArrowDown />}
-              {speed(focus.rx_bps)}
+              {speed(focus.rx_bps, unit)}
             </span>
             <span class={seriesClasses[1]}>
               {seriesLabels ? <b>{seriesLabels[1]}</b> : <ArrowUp />}
-              {speed(focus.tx_bps)}
+              {speed(focus.tx_bps, unit)}
             </span>
           </div>
         </div>
@@ -331,6 +340,7 @@ function RateChart({
 
 function Plot({ compact = false }: { compact?: boolean }) {
   const { status, history, sample, live, connecting } = useConsole()
+  const [speedUnit, setSpeedUnit] = useSpeedUnit()
   const [range, setRange] = useState<Range>(compact ? 'live' : '24h')
   const [wanView, setWanView] = useState<string>('all')
   const [compareDir, setCompareDir] = useState<Direction>('rx_bps')
@@ -423,13 +433,23 @@ function Plot({ compact = false }: { compact?: boolean }) {
         </>
       }
       side={
-        <div class="tabs">
-          <Selection value={range} />
-          {ranges.map((key) => (
-            <button key={key} onClick={() => setRange(key)} aria-pressed={range === key}>
-              {t.ranges[key]}
-            </button>
-          ))}
+        <div class="plot-controls">
+          <Select
+            class="speed-unit-select"
+            aria-label="网速单位"
+            menuMinWidth={104}
+            value={speedUnit}
+            options={[...SPEED_UNITS]}
+            onChange={(v) => setSpeedUnit(v as SpeedUnit)}
+          />
+          <div class="tabs">
+            <Selection value={range} />
+            {ranges.map((key) => (
+              <button key={key} onClick={() => setRange(key)} aria-pressed={range === key}>
+                {t.ranges[key]}
+              </button>
+            ))}
+          </div>
         </div>
       }
     >
@@ -472,7 +492,7 @@ function Plot({ compact = false }: { compact?: boolean }) {
       )}
       <div class="speeds">
         {directions.map((key, i) => {
-          const [value, unit] = rates ? speed(rates[key]).split(' ') : ['—', '']
+          const [value, unit] = rates ? speed(rates[key], speedUnit).split(' ') : ['—', '']
           const cls = isCompare ? (i ? 'wan2' : 'blue') : i ? 'upload' : 'blue'
           const w = isCompare ? liveWans[i] : undefined
           const label = isCompare
@@ -489,7 +509,7 @@ function Plot({ compact = false }: { compact?: boolean }) {
                 <span class="speed-label">{label}</span>
               </span>
               <strong>{value}</strong> <small>{unit}</small>
-              {summary?.peak && <small class="speed-peak">峰值 {speed(summary.peak[key])}</small>}
+              {summary?.peak && <small class="speed-peak">峰值 {speed(summary.peak[key], speedUnit)}</small>}
             </div>
           )
         })}
@@ -499,6 +519,7 @@ function Plot({ compact = false }: { compact?: boolean }) {
           <RateChart
             points={points}
             range={displayed}
+            unit={speedUnit}
             spansCalendarDay={summary?.spansCalendarDay}
             seriesClasses={chartClasses}
             seriesLabels={compareLabels}
@@ -531,8 +552,8 @@ function Plot({ compact = false }: { compact?: boolean }) {
                     {!w.up && <span class="wan-off-tag">未连接</span>}
                   </span>
                   <span class="wan-row-rates">
-                    <span class={idx === 1 ? 'wan2' : 'blue'}>↓ {speed(w.rx_bps)}</span>
-                    <span class="upload">↑ {speed(w.tx_bps)}</span>
+                    <span class={idx === 1 ? 'wan2' : 'blue'}>↓ {speed(w.rx_bps, speedUnit)}</span>
+                    <span class="upload">↑ {speed(w.tx_bps, speedUnit)}</span>
                     <small class="wan-row-daily">今日 {bytes(w.daily_rx_bytes + w.daily_tx_bytes)}</small>
                   </span>
                 </div>
@@ -735,14 +756,18 @@ function RouterCard() {
                   class="mesh-node-btn"
                   onClick={() => setActiveNodeId(node.id)}
                 >
-                  <i class={`mesh-dot ${node.online ? 'on' : 'off'}`} />
+                  <i class={`mesh-dot ${node.online ? (node.stock_offline ? 'warn' : 'on') : 'off'}`} />
                   <span class="mesh-node-main">
                     <b class="truncate">{node.name}</b>
                     <small class="truncate">{formatMeshBackhaul(node)}</small>
                   </span>
                   <span class="mesh-node-right">
                     {node.online ? (
-                      <span class="mesh-clients">{count(node.client_count)} 台</span>
+                      node.stock_offline ? (
+                        <span class="mesh-off-pill">原厂离线</span>
+                      ) : (
+                        <span class="mesh-clients">{count(node.client_count)} 台</span>
+                      )
                     ) : (
                       <span class="mesh-off-pill">离线</span>
                     )}
@@ -803,6 +828,7 @@ function WANStats() {
           <Metric label={t.dailyRatio} value={ratio} />
           <Metric label={t.activeLinks} value={connections} />
         </div>
+        <small class="muted wan-scope-note">{t.wanScopeNote}</small>
       </Card>
     )
   }
@@ -920,6 +946,7 @@ function WANStats() {
           )
         })}
       </div>
+      <small class="muted wan-scope-note">{t.wanScopeNote}</small>
     </Card>
   )
 }
@@ -1001,14 +1028,80 @@ const deviceTrafficSortLabels: Record<DeviceTrafficSort, string> = {
 function DeviceTrafficCard() {
   const [days, setDays] = useState<1 | 7 | 30>(7)
   const [sortBy, setSortBy] = useState<DeviceTrafficSort>('up')
+  const [togglingMac, setTogglingMac] = useState('')
+  const [togglingWAN, setTogglingWAN] = useState(false)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearScope, setClearScope] = useState<'wan' | 'all'>('wan')
   const source = useRemote<DeviceTrafficReport>(`/traffic/devices?days=${days}`, 30000)
   const exportAction = useAction()
   const { notify } = useConsole()
   const report = source.data
+  const wb = report?.wan_breakdown
+  const wanMode = !!wb?.enabled
+  const scope = wanMode ? 'wan' : 'total'
   const items = useMemo(
-    () => sortDeviceTrafficItems(report?.devices ?? [], sortBy),
-    [report?.devices, sortBy],
+    () => sortDeviceTrafficItems(report?.devices ?? [], sortBy, scope),
+    [report?.devices, sortBy, scope],
   )
+  const wanTotals = useMemo(() => {
+    let rx = 0
+    let tx = 0
+    for (const it of report?.devices ?? []) {
+      rx += it.wan_rx_bytes ?? 0
+      tx += it.wan_tx_bytes ?? 0
+    }
+    return { rx, tx }
+  }, [report?.devices])
+  const totalRx = wanMode ? wanTotals.rx : (report?.total_rx_bytes ?? 0)
+  const totalTx = wanMode ? wanTotals.tx : (report?.total_tx_bytes ?? 0)
+  const wanCoverage = useMemo(() => {
+    if (!wanMode || !report?.wan_total_complete) return null
+    const wanRx = report.wan_total_rx_bytes ?? 0
+    const wanTx = report.wan_total_tx_bytes ?? 0
+    if (wanRx + wanTx <= 0) return null
+    const splitAll = wanTotals.rx + wanTotals.tx
+    // The WAN total comes from the WAN port sampler while the per-device WAN
+    // bytes come from conntrack accounting; on FFE platforms the two sources
+    // can disagree (hardware counters are sampled with estimates). Hide the
+    // coverage line when the split clearly exceeds the WAN total.
+    if (splitAll > (wanRx + wanTx) * 1.05) return null
+    const unattributed = Math.max(0, wanRx + wanTx - splitAll)
+    const coverage = Math.min(1, splitAll / (wanRx + wanTx))
+    return {
+      low: coverage < 0.85,
+      text: `外网拆分覆盖 ${percent(coverage)}，未归属 ${bytes(unattributed)}（硬件加速旁路与路由器本机流量，大流量长连接可能被少计）`,
+      title: '覆盖率 = 各设备外网拆分合计 ÷ WAN 口实际字节；未归属包含 FFE/NPU 硬件加速旁路的大流量与路由器本机流量',
+    }
+  }, [report, wanMode, wanTotals])
+  const wanToggleTitle = !wb?.supported
+    ? '当前内核不支持 nf_conntrack_acct，无法开启外网流量拆分'
+    : '开启后按连接逐条统计各设备外网流量（估算级，5 秒采样，大流量长连接可能被硬件加速少计）；关闭即停止统计并恢复，不影响路由器设置'
+  const toggleWAN = async (next: boolean) => {
+    if (togglingWAN) return
+    setTogglingWAN(true)
+    try {
+      await api('/traffic/wan-breakdown', 'POST', { enabled: next })
+      await source.reload()
+      notify(next ? '已开启外网流量拆分，约 5 秒后开始累计外网流量' : '已关闭外网流量拆分')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '操作失败', 'warn')
+    } finally {
+      setTogglingWAN(false)
+    }
+  }
+  const toggleIgnoreHighUpload = async (item: DeviceTrafficItem, ignore: boolean) => {
+    if (togglingMac) return
+    setTogglingMac(item.mac)
+    try {
+      await api(`/devices/${encodeURIComponent(item.mac)}`, 'PATCH', { ignore_high_upload: ignore })
+      await source.reload()
+      notify(ignore ? `已忽略 ${item.name} 的高上传提示` : `已恢复 ${item.name} 的高上传提示`)
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '操作失败', 'warn')
+    } finally {
+      setTogglingMac('')
+    }
+  }
   const runExport = (format: 'csv' | 'json') => {
     void exportAction.run(async () => {
       const name = await exportFile(
@@ -1028,10 +1121,23 @@ function DeviceTrafficCard() {
           <HardDrive class="blue" />
           按设备累计流量
           {report && <span class="device-count">{items.length}</span>}
+          {wanMode && (
+            <Badge tone="muted" title="当前按外网口径显示：仅统计经过 WAN 的流量（估算级）">
+              外网口径
+            </Badge>
+          )}
         </>
       }
       side={
-        <div class="row wrap">
+        <div class="row wrap dev-traffic-side">
+          <span class="dev-traffic-toggle" title={wanToggleTitle}>
+            <Toggle
+              label="外网流量拆分"
+              checked={wanMode}
+              disabled={!wb?.supported || togglingWAN}
+              onChange={(e) => void toggleWAN(e.currentTarget.checked)}
+            />
+          </span>
           <div class="tabs" role="group" aria-label="统计周期">
             <Selection value={String(days)} />
             {deviceTrafficWindows.map(([val, label]) => (
@@ -1056,6 +1162,17 @@ function DeviceTrafficCard() {
             onClick={() => runExport('json')}
           >
             JSON
+          </Button>
+          <Button
+            kind="ghost"
+            icon={<Trash2 />}
+            disabled={!items.length}
+            onClick={() => {
+              setClearScope(wanMode || wanTotals.rx + wanTotals.tx > 0 ? 'wan' : 'all')
+              setConfirmClear(true)
+            }}
+          >
+            清空
           </Button>
         </div>
       }
@@ -1082,7 +1199,12 @@ function DeviceTrafficCard() {
         </div>
         {report && (
           <small class="muted">
-            {report.since_date} ~ {report.until_date} · 合计下载 {bytes(report.total_rx_bytes)} · 上传 {bytes(report.total_tx_bytes)}
+            {report.since_date} ~ {report.until_date} · {wanMode ? '外网合计' : '合计'}下载 {bytes(totalRx)} · 上传 {bytes(totalTx)}
+          </small>
+        )}
+        {wanCoverage && (
+          <small class={wanCoverage.low ? 'muted amber' : 'muted'} title={wanCoverage.title}>
+            {wanCoverage.text}
           </small>
         )}
       </div>
@@ -1096,34 +1218,77 @@ function DeviceTrafficCard() {
             <div class="dev-traffic-list">
               <div class="dev-traffic-row row-label">
                 <span>设备</span>
-                <span>下载</span>
-                <span>上传</span>
-                <span>上下行比</span>
+                <span>{wanMode ? '外网下载' : '下载'}</span>
+                <span>{wanMode ? '外网上传' : '上传'}</span>
+                <span>{wanMode ? '外网上行比' : '上下行比'}</span>
               </div>
               {items.map((item) => {
-                const ratioText = formatDeviceUploadRatio(item)
+                const { rx, tx } = deviceTrafficBytes(item, scope)
+                const ratioText = formatScopeUploadRatio(item, scope)
                 const srcLabel = trafficSourceLabel(item.source)
+                const minUploadMiB = report?.pcdn_min_upload_mib ?? 512
+                const ratioThreshold = report?.pcdn_ratio_threshold ?? 0.8
+                const minUploadBytes = minUploadMiB * 1024 * 1024
+                const ratioInf = rx === 0 && tx > 0
+                const highUpload =
+                  !item.ignore_high_upload &&
+                  (wanMode ? tx >= minUploadBytes && (rx === 0 || tx / rx >= ratioThreshold) : !!item.pcdn_suspect)
+                const lanBytes = Math.max(0, item.total_bytes - (item.wan_rx_bytes ?? 0) - (item.wan_tx_bytes ?? 0))
+                const pcdnTitle = wanMode
+                  ? `外网上传 ≥ ${minUploadMiB} MiB 且外网上行比 ≥ ${Math.round(ratioThreshold * 100)}%，常见于 NAS 同步、网盘备份、BT/PT 或后台共享`
+                  : `上传 ≥ ${minUploadMiB} MiB 且上下行比 ≥ ${Math.round(ratioThreshold * 100)}%，常见于 NAS 同步、网盘备份、BT/PT 或后台共享`
                 return (
                   <div key={item.mac} class="dev-traffic-row">
                     <div class="shrink">
                       <div class="row tight">
                         <i class={`dot ${item.online ? 'green' : 'muted'}`} />
                         <b class="truncate">{item.name}</b>
-                        {item.pcdn_suspect && (
-                          <Badge tone="amber" title={`上传 ≥ ${report?.pcdn_min_upload_mib ?? 512} MiB 且上下行比 ≥ ${Math.round((report?.pcdn_ratio_threshold ?? 0.8) * 100)}%`}>
-                            高上传 / 疑似 PCDN
+                        {highUpload ? (
+                          <>
+                            <Badge tone="amber" title={pcdnTitle}>
+                              高上传
+                            </Badge>
+                            <button
+                              type="button"
+                              class="inline-btn"
+                              disabled={togglingMac === item.mac}
+                              title="忽略此设备的高上传提示（可在设备详情恢复）"
+                              onClick={() => void toggleIgnoreHighUpload(item, true)}
+                            >
+                              忽略
+                            </button>
+                          </>
+                        ) : item.ignore_high_upload ? (
+                          <button
+                            type="button"
+                            class="inline-btn"
+                            disabled={togglingMac === item.mac}
+                            title="已忽略此设备的高上传提示，点击恢复"
+                            onClick={() => void toggleIgnoreHighUpload(item, false)}
+                          >
+                            已忽略高上传
+                          </button>
+                        ) : !wanMode && item.possible_local_transfer ? (
+                          <Badge tone="muted" title="单设备流量明显高于整机 WAN 上传，多为局域网内传输（如 NAS 拷贝）">
+                            含内网互传
                           </Badge>
-                        )}
+                        ) : null}
                       </div>
                       <small class="truncate">
-                        {[item.mac, item.ip, srcLabel, item.days_active > 1 ? `活跃 ${item.days_active} 天` : '']
+                        {[
+                          item.mac,
+                          item.ip,
+                          srcLabel,
+                          item.days_active > 1 ? `活跃 ${item.days_active} 天` : '',
+                          wanMode ? `内网约 ${bytes(lanBytes)}` : '',
+                        ]
                           .filter(Boolean)
                           .join(' · ')}
                       </small>
                     </div>
-                    <span class="blue"><ArrowDown />{bytes(item.rx_bytes)}</span>
-                    <span class="upload"><ArrowUp />{bytes(item.tx_bytes)}</span>
-                    <b class={item.pcdn_suspect || item.upload_ratio_inf ? 'amber' : undefined}>{ratioText}</b>
+                    <span class="blue"><ArrowDown />{bytes(rx)}</span>
+                    <span class="upload"><ArrowUp />{bytes(tx)}</span>
+                    <b class={highUpload || ratioInf ? 'amber' : undefined}>{ratioText}</b>
                   </div>
                 )
               })}
@@ -1132,12 +1297,43 @@ function DeviceTrafficCard() {
         }
       </Read>
       <small class="muted">
-        按 MAC 跨 Wi-Fi 重连持续累计，数据基于无线驱动与单设备有线口计数（含局域网互传，排查 PCDN 请结合上方 WAN 上传核对）；本地滚动保留 {report?.retention_days ?? 30} 天，按天低频落盘。
+        {wanMode ? (
+          <>
+            外网下载/上传来自系统逐连接字节统计（nf_conntrack，5 秒采样，估算级，与上方 WAN 总量可能存在少量偏差）；内网流量 ≈ 设备总量 − 外网；本地滚动保留 {report?.retention_days ?? 30} 天，按天自动保存。
+          </>
+        ) : (
+          <>
+            按 MAC 跨 Wi-Fi 重连持续累计，数据基于无线驱动与单设备有线口计数（含局域网互传；需要区分外网与内网时，可打开右上角「外网流量拆分」；NAS 等常驻上传设备可点「忽略」或在设备详情中关闭提示）；本地滚动保留 {report?.retention_days ?? 30} 天，按天自动保存。
+          </>
+        )}
       </small>
+      {confirmClear && (
+        <Confirm
+          title="清空按设备累计流量"
+          danger
+          close={() => setConfirmClear(false)}
+          task={async () => {
+            await api('/traffic/devices/clear', 'POST', { scope: clearScope, days: 0 })
+            await source.reload()
+          }}
+          success={clearScope === 'wan' ? '已清空外网拆分口径的累计数据' : '已清空全部按设备累计流量'}
+        >
+          <div class="stack tight">
+            <p>手动清空本地滚动窗口（最长 {report?.retention_days ?? 30} 天）内的按设备累计流量，用于计数异常或误统计后重新开始；不影响路由器设置，不可撤销。</p>
+            <div class="wan-pills" role="group" aria-label="清空范围">
+              <button type="button" class="wan-pill" aria-pressed={clearScope === 'wan'} onClick={() => setClearScope('wan')}>
+                仅外网拆分口径（保留总流量）
+              </button>
+              <button type="button" class="wan-pill" aria-pressed={clearScope === 'all'} onClick={() => setClearScope('all')}>
+                全部累计（含总流量）
+              </button>
+            </div>
+          </div>
+        </Confirm>
+      )}
     </Card>
   )
 }
-
 export function Traffic() {
   return (
     <div class="stack">

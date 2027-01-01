@@ -65,7 +65,7 @@ export function elapsed(ms: number) {
 
 const kinds: Record<string, string> = {
   'automation.save': '更新自动化规则', 'automation.sample': '留存健康样本', 'automation.alert': '创建自动化告警', 'automation.deliver': '投递插件事件',
-  'clock.corrected': '系统时钟已校准', 'system.start': '宿主启动',
+  'clock.corrected': '系统时钟已校准', 'system.start': '宿主启动', 'system.restart': '重启面板服务', 'system.reboot': '重启路由器',
   'plugin.install': '安装插件', 'plugin.update': '更新插件', 'plugin.enable': '启用插件',
   'plugin.disable': '停用插件', 'plugin.start': '启动插件', 'plugin.stop': '停止插件',
   'plugin.exit': '插件异常退出或失去就绪状态',

@@ -95,5 +95,7 @@ test('timeline reports partial snapshot and event file write with source', () =>
   assert.equal(eventLabel({ kind: 'snapshot.restore', result: 'partial', origin: 'mcp' }).tone, 'amber')
   assert.equal(eventLabel({ kind: 'snapshot.restore', result: 'partial', origin: 'mcp' }).origin, 'AI 操作')
   assert.equal(eventLabel({ kind: 'automation.deliver', result: 'success' }).result, '已写入最新事件')
+  assert.equal(eventLabel({ kind: 'system.restart', result: 'pending' }).kind, '重启面板服务')
+  assert.equal(eventLabel({ kind: 'system.reboot', result: 'pending' }).kind, '重启路由器')
   assert.equal(eventLabel({ origin: 'unknown-input' }).origin, '未知')
 })

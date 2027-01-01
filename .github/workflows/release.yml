@@ -472,6 +472,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: src/zteplus/go.mod
+          cache: ${{ github.event_name == 'workflow_dispatch' && inputs.ios_runner == 'macos-15' }}
           cache-dependency-path: companion/go.sum
 
       - name: Ensure XcodeGen is installed

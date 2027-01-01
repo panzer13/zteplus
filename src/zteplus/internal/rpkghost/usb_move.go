@@ -143,7 +143,7 @@ func (m *Manager) MoveStorage(ctx context.Context, id, etag, target string) (Ite
 		}
 		free, err := m.o.USBFree(mount)
 		if err != nil || free-USBFloorBytes-65536 < size {
-			return ErrSpace
+			return newSpaceErrorf("USB 可用空间不足，迁移需保留至少 64 MiB 安全底线")
 		}
 		return nil
 	}

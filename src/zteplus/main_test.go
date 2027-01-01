@@ -389,3 +389,27 @@ func TestMaybeDispatchBuiltinApplet(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitDaemonActionDistinguishesRestartAndReboot(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+
+	// Restart path.
+	ctx1, stop1 := context.WithCancel(context.Background())
+	restart1 := make(chan struct{}, 1)
+	reboot1 := make(chan struct{}, 1)
+	restart1 <- struct{}{}
+	act1, err1 := waitDaemonAction(ctx1, stop1, restart1, reboot1, make(chan error, 1), logger)
+	if act1 != daemonActionRestart || err1 != nil || ctx1.Err() == nil {
+		t.Fatalf("restart: action=%v err=%v ctxErr=%v", act1, err1, ctx1.Err())
+	}
+
+	// Reboot path.
+	ctx2, stop2 := context.WithCancel(context.Background())
+	restart2 := make(chan struct{}, 1)
+	reboot2 := make(chan struct{}, 1)
+	reboot2 <- struct{}{}
+	act2, err2 := waitDaemonAction(ctx2, stop2, restart2, reboot2, make(chan error, 1), logger)
+	if act2 != daemonActionReboot || err2 != nil || ctx2.Err() == nil {
+		t.Fatalf("reboot: action=%v err=%v ctxErr=%v", act2, err2, ctx2.Err())
+	}
+}

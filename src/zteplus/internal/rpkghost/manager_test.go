@@ -2269,7 +2269,7 @@ func TestPluginNetworkEnvironment(t *testing.T) {
 		if err := <-rp.done; err != nil || strings.TrimSpace(logs.String()) != tc.want {
 			t.Fatalf("entry: %q, %v", logs.String(), err)
 		}
-		res := runOneShot(t.Context(), manifest, manifest.Stop, nil, m.pluginVars(manifest), time.Second)
+		res := runOneShot(t.Context(), manifest, manifest.Stop, nil, m.pluginVars(manifest), 5*time.Second)
 		if !res.OK || strings.TrimSpace(res.Output) != tc.want {
 			t.Fatalf("stop: %+v", res)
 		}

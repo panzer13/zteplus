@@ -23,7 +23,7 @@ declare const DEMO_TOOLS: {
   stock_tuning: boolean
   stock_web?: boolean
 }[]
-const updateNotes = '### 新功能\n\n- 在「AI 与 MCP」中支持仅验证保存原厂密码用于同步设备备注，无需开启 AI 接口\n- 工具箱手动开启临时 Telnet 时一次性展示随机密码，支持查看复制且不写入日志\n- ZTEPlus-Lite 首次设密与改密增加二次确认与明文切换，避免输错锁死面板\n\n### 体验优化\n\n- 大幅精简程序与网页体积并改用系统字体，256M 与带坏块老机型安装更轻松\n- 优化路由器内存与连接扫描占用，降低长稳运行时的内存峰值与卡顿\n- 全端明确区分原厂密码、面板密码与备份口令，补充忘记密码找回提示\n\n### 问题修复\n\n- 修复 BE6800 Pro+ 在 4B8 同源底包下因型号识别冲突导致冷备失败的问题\n- 修复 DoH 连接失效后无法自动恢复的问题，持续解析异常时在界面及时提醒\n- 修复 6 小时等历史流量图表的均速失真与底部累计口径不统一的问题\n- 修复部分路由器因缺少本地时区导致每日流量统计未在午夜零点切换的问题'
+const updateNotes = '### 问题修复\n\n- 修复高负载测速时实时网速曲线每隔约 10 秒规律掉一半并伴随虚高锯齿的问题\n- 修复部分短弹窗被异常拉长至全屏高度，以及手机端弹窗底部按钮边缘被裁切的问题\n- 修复自动更新建议提示误用红色告警底色，以及清空流量弹窗间距异常等界面细节问题\n\n### 体验优化\n\n- 网速单位切换菜单改用面板统一下拉组件，重启弹窗与系统页布局更紧凑协调'
 const epoch = 'demo-session'
 const events: Body[] = []
 const automation: { rules: Body[]; history: Body[]; revision: number } = {
@@ -176,6 +176,10 @@ const update = {
   pending: false,
   online_enabled: true,
   auto_check: false,
+  auto_update: false,
+  auto_update_time: '04:00',
+  auto_update_interval_days: 1,
+  auto_update_weekday: 0,
   prefer_direct: false,
   manifest_url: 'https://github.com/MiohalationM/zteplus/releases/latest',
   reclaimable_bytes: 0,
@@ -623,7 +627,45 @@ export function system(req: RequestData) {
     case '/system/backup/plugin-recipes':
       return method === 'DELETE' ? { ok: true } : { recipes: [] }
     case '/system/update':
-      return Object.assign(update, body)
+      if (method === 'PATCH') {
+        if (body.online_enabled === false) {
+          update.online_enabled = false
+          update.auto_check = false
+          update.auto_update = false
+        } else if (body.online_enabled === true) {
+          update.online_enabled = true
+        }
+        if (body.auto_check === false) {
+          update.auto_check = false
+          update.auto_update = false
+        } else if (body.auto_check === true) {
+          update.online_enabled = true
+          update.auto_check = true
+        }
+        if (body.auto_update === true) {
+          update.online_enabled = true
+          update.auto_check = true
+          update.auto_update = true
+        } else if (body.auto_update === false) {
+          update.auto_update = false
+        }
+        if (typeof body.auto_update_time === 'string' && body.auto_update_time) {
+          update.auto_update_time = body.auto_update_time
+        }
+        if (body.auto_update_interval_days === 1 || body.auto_update_interval_days === 3 || body.auto_update_interval_days === 7) {
+          update.auto_update_interval_days = body.auto_update_interval_days
+        }
+        if (typeof body.auto_update_weekday === 'number' && Number.isInteger(body.auto_update_weekday) && body.auto_update_weekday >= 0 && body.auto_update_weekday <= 6) {
+          update.auto_update_weekday = body.auto_update_weekday
+        }
+        if (typeof body.prefer_direct === 'boolean') {
+          update.prefer_direct = body.prefer_direct
+        }
+        if (typeof body.manifest_url === 'string') {
+          update.manifest_url = body.manifest_url
+        }
+      }
+      return update
     case '/system/update/progress':
       return { active: false, downloaded_bytes: 0, total_bytes: 0 }
     case '/system/update/cancel':

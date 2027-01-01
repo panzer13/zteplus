@@ -865,9 +865,31 @@ p a,
 footer {
   padding: 46px 0;
 }
+.footer-thanks {
+  margin: 22px 0 0;
+  font-size: 14px;
+  line-height: 1.7;
+  color: color-mix(in srgb, var(--ink) 76%, var(--muted));
+}
+.footer-thanks a {
+  margin-left: 8px;
+  font-weight: 560;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.footer-thanks a:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.doc-footer-thanks {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: color-mix(in srgb, var(--ink) 76%, var(--muted));
+}
 .footer-bottom {
   border-top: 1px solid var(--line);
-  margin-top: 32px;
+  margin-top: 22px;
   padding-top: 22px;
   color: var(--muted);
   gap: 22px;

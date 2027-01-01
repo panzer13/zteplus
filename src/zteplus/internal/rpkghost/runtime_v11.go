@@ -94,6 +94,9 @@ func (m *Manager) resolveExecPathLocked(ctx context.Context, pkgDir, entry, entr
 		if m.pruneExecCacheLocked() > 0 {
 			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
 		}
+		if errors.Is(err, ErrSpace) && m.pruneExecCachePressureLocked() > 0 {
+			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+		}
 	}
 	return path, digest, err
 }
@@ -136,6 +139,9 @@ func (m *Manager) stageUSBExecPathLocked(ctx context.Context, rec *pluginRecord,
 		if m.pruneExecCacheLocked() > 0 {
 			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
 		}
+		if errors.Is(err, ErrSpace) && m.pruneExecCachePressureLocked() > 0 {
+			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
+		}
 	}
 	return path, digest, err
 }
@@ -155,33 +161,78 @@ func resolveEntryExecPathWithExec(ctx context.Context, pkgDir, entry, entryMode,
 	return p, err
 }
 
+type execCacheBudgetInfo struct {
+	allowed     int64
+	used        int64
+	maxBudget   int64
+	tmpfsFree   int64
+	hasTmpfs    bool
+	limitedByFS bool
+}
+
 func execCacheCopyLimit(cacheRoot string, needBytes, maxBudget, maxCap int64, freeFn func(string) (int64, error)) (int64, error) {
-	allowed := maxCap
+	info, err := execCacheCopyLimitInfo(cacheRoot, needBytes, maxBudget, maxCap, freeFn)
+	return info.allowed, err
+}
+
+func execCacheCopyLimitInfo(cacheRoot string, needBytes, maxBudget, maxCap int64, freeFn func(string) (int64, error)) (execCacheBudgetInfo, error) {
+	info := execCacheBudgetInfo{
+		allowed:   maxCap,
+		maxBudget: maxBudget,
+	}
+	mib := func(v int64) float64 { return float64(max(v, 0)) / (1024 * 1024) }
 	if maxBudget > 0 {
 		used := util.DirSizeBytes(cacheRoot)
+		info.used = used
 		rem := maxBudget - used
 		if rem <= 0 || (needBytes > 0 && needBytes > rem) {
-			return 0, fmt.Errorf("%w: 运行时执行缓存超出预算 (已用 %.1f MiB / 上限 %.1f MiB)", ErrSpace, float64(used)/(1024*1024), float64(maxBudget)/(1024*1024))
+			if used > 0 {
+				return execCacheBudgetInfo{}, newSpaceErrorf("内存执行缓存空间不足（已用 %.1f / 上限 %.1f MiB，剩余 %.1f MiB；请停止其他插件释放缓存）",
+					mib(used), mib(maxBudget), mib(rem))
+			}
+			return execCacheBudgetInfo{}, newSpaceErrorf("内存执行缓存空间不足（单机上限 %.1f MiB；大体积 USB 插件建议关闭 xz_runtime 并在 ext4 分区直接运行）",
+				mib(maxBudget))
 		}
-		if rem < allowed {
-			allowed = rem
+		if rem < info.allowed {
+			info.allowed = rem
 		}
 	}
 	if freeFn != nil {
 		parent := filepath.Dir(cacheRoot)
 		free, err := freeFn(parent)
 		if err != nil {
-			return 0, fmt.Errorf("%w: 无法检测内存执行缓存剩余空间: %v", ErrSpace, err)
+			return execCacheBudgetInfo{}, newSpaceErrorf("无法检测内存运行盘（tmpfs）剩余空间: %v", err)
 		}
+		info.tmpfsFree = free
+		info.hasTmpfs = true
 		remFree := free - execCacheHeadroomBytes
 		if remFree <= 0 || (needBytes > 0 && needBytes > remFree) {
-			return 0, fmt.Errorf("%w: 内存执行缓存剩余空间不足（可用 %.1f MiB，需预留 8.0 MiB 安全余量）", ErrSpace, float64(max(free, 0))/(1024*1024))
+			return execCacheBudgetInfo{}, newSpaceErrorf("内存运行盘（tmpfs）剩余空间不足（当前可用 %.1f MiB，需预留 8.0 MiB 安全余量）",
+				mib(free))
 		}
-		if remFree < allowed {
-			allowed = remFree
+		if remFree < info.allowed {
+			info.allowed = remFree
+			info.limitedByFS = true
 		}
 	}
-	return allowed, nil
+	return info, nil
+}
+
+func formatExecCacheOverflow(action string, info execCacheBudgetInfo) error {
+	mib := func(v int64) float64 { return float64(max(v, 0)) / (1024 * 1024) }
+	if info.limitedByFS && info.hasTmpfs {
+		return newSpaceErrorf("内存运行盘（tmpfs）空间不足，%s超出可用余量（本次可用 %.1f MiB，tmpfs 剩余 %.1f MiB，需预留 8.0 MiB）",
+			action, mib(info.allowed), mib(info.tmpfsFree))
+	}
+	if info.maxBudget > 0 {
+		if info.used > 0 {
+			return newSpaceErrorf("内存执行缓存空间不足，%s超出预算（本次可用 %.1f MiB，缓存已用 %.1f / %.1f MiB；请停止其他插件释放缓存）",
+				action, mib(info.allowed), mib(info.used), mib(info.maxBudget))
+		}
+		return newSpaceErrorf("内存执行缓存空间不足，%s超出单机上限（上限 %.1f MiB；大体积 USB 插件建议关闭 xz_runtime 并在 ext4 分区直接运行）",
+			action, mib(info.maxBudget))
+	}
+	return newSpaceErrorf("内存执行缓存空间不足，%s超出可用预算（本次可用 %.1f MiB）", action, mib(info.allowed))
 }
 
 func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string, execCapable bool, maxBudget int64, freeFn func(string) (int64, error)) (string, string, error) {
@@ -215,7 +266,7 @@ func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, c
 			}
 			return target, sum, nil
 		}
-		allowed, err := execCacheCopyLimit(cacheRoot, fi.Size(), maxBudget, USBMaxExpanded, freeFn)
+		info, err := execCacheCopyLimitInfo(cacheRoot, fi.Size(), maxBudget, USBMaxExpanded, freeFn)
 		if err != nil {
 			return "", "", err
 		}
@@ -223,10 +274,11 @@ func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, c
 			return "", "", fmt.Errorf("创建执行缓存目录失败: %w", err)
 		}
 		tmpPath := target + ".tmp-" + newNonce()[:8]
-		if err := copyExecFile(p, tmpPath, allowed); err != nil {
+		if err := copyExecFile(p, tmpPath, info.allowed); err != nil {
 			_ = os.Remove(tmpPath)
-			if errors.Is(err, rpkg.ErrTooLarge) && allowed < USBMaxExpanded {
-				return "", "", fmt.Errorf("%w: 复制入口超出执行缓存预算", ErrSpace)
+			_ = os.Remove(dir)
+			if errors.Is(err, rpkg.ErrTooLarge) && info.allowed < USBMaxExpanded {
+				return "", "", formatExecCacheOverflow("复制入口", info)
 			}
 			return "", "", fmt.Errorf("复制入口至执行缓存失败: %w", err)
 		}
@@ -260,7 +312,7 @@ func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, c
 	if xfi, xerr := os.Stat(xzPath); xerr == nil {
 		xzSize = xfi.Size()
 	}
-	allowed, err := execCacheCopyLimit(cacheRoot, xzSize, maxBudget, rpkg.MaxExpanded, freeFn)
+	info, err := execCacheCopyLimitInfo(cacheRoot, xzSize, maxBudget, rpkg.MaxExpanded, freeFn)
 	if err != nil {
 		return "", "", err
 	}
@@ -268,10 +320,11 @@ func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, c
 		return "", "", fmt.Errorf("创建运行时缓存目录失败: %w", err)
 	}
 	tmpPath := target + ".tmp-" + newNonce()[:8]
-	if err := rpkg.DecompressXZFile(ctx, xzPath, tmpPath, allowed); err != nil {
+	if err := rpkg.DecompressXZFile(ctx, xzPath, tmpPath, info.allowed); err != nil {
 		_ = os.Remove(tmpPath)
-		if errors.Is(err, rpkg.ErrTooLarge) && allowed < rpkg.MaxExpanded {
-			return "", "", fmt.Errorf("%w: 解压运行时入口超出执行缓存预算", ErrSpace)
+		_ = os.Remove(dir)
+		if errors.Is(err, rpkg.ErrTooLarge) && info.allowed < rpkg.MaxExpanded {
+			return "", "", formatExecCacheOverflow("解压运行时入口", info)
 		}
 		return "", "", fmt.Errorf("运行时解压入口失败: %w", err)
 	}

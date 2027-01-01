@@ -2458,6 +2458,108 @@ func TestSR7011ChainStockUUFullLifecycleAndGuards(t *testing.T) {
 	})
 }
 
+func TestSR7011SSHDeferredWaitDoesNotBlock(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	realSleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep not found")
+	}
+	for _, cancel := range []bool{false, true} {
+		name := "deferred_launch"
+		if cancel {
+			name = "cancelled_by_stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, sub := range []string{"ssh32/dbd", "bin", "dev/pts"} {
+				if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, tool := range []string{"cat", "chmod", "cp", "date", "grep", "ln", "mkdir", "mv", "rm", "rmdir", "sed", "tr", "wc"} {
+				p, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skipf("missing %s", tool)
+				}
+				if err := os.Symlink(p, filepath.Join(dir, "bin", tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rep := strings.NewReplacer(
+				"export PATH=/sbin:/bin:/usr/sbin:/usr/bin", "export PATH="+dir+"/bin",
+				"/Plugin/ssh32", dir+"/ssh32",
+				"/var/log", dir,
+				"/var/run", dir,
+				"/proc/mounts", dir+"/mounts",
+				"/dev/null", "/dev/null",
+				"/dev", dir+"/dev",
+			)
+			writeFile := func(rel, body string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFile("ssh32/start.sh", rep.Replace(ssh32StartScriptARM64))
+			writeFile("ssh32/stop.sh", rep.Replace(ssh32StopScriptARM64))
+			writeFile("mounts", "")
+			writeFile("ssh32/host_ed25519", "fixture")
+			writeFile("ssh32/dbd/authorized_keys", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@example\n")
+			writeFile("ssh32/dropbear", "#!/bin/sh\necho \"launch $*\" >> "+dir+"/launches\n")
+			writeFile("addresses", "")
+			writeFile("bin/ifconfig", "#!/bin/sh\n[ \"$1\" = br0 ] && cat "+dir+"/addresses\n")
+			writeFile("bin/sleep", "#!/bin/sh\nexec "+realSleep+" 0.05\n")
+			t.Cleanup(func() {
+				_ = os.Remove(filepath.Join(dir, "ssh32-wait"))
+				_ = os.Remove(filepath.Join(dir, "ssh32-watch"))
+				time.Sleep(80 * time.Millisecond)
+			})
+
+			start := time.Now()
+			cmd := exec.Command(sh, filepath.Join(dir, "ssh32/start.sh"))
+			cmd.Env = []string{"PATH=" + filepath.Join(dir, "bin")}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("start.sh failed: %v %s", err, out)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("ssh32StartScriptARM64 blocked caller for %v when br0 has no IPv4", elapsed)
+			}
+			if cancel {
+				stopCmd := exec.Command(sh, filepath.Join(dir, "ssh32/stop.sh"))
+				stopCmd.Env = []string{"PATH=" + filepath.Join(dir, "bin")}
+				if out, err := stopCmd.CombinedOutput(); err != nil {
+					t.Fatalf("stop.sh failed: %v %s", err, out)
+				}
+				writeFile("addresses", " inet addr:10.10.2.20\n")
+				time.Sleep(150 * time.Millisecond)
+				if b, err := os.ReadFile(filepath.Join(dir, "launches")); err == nil && len(b) > 0 {
+					t.Fatalf("dropbear launched after stop.sh cancelled waiter: %s", b)
+				}
+				return
+			}
+			writeFile("addresses", " inet addr:10.10.2.20\n")
+			var got string
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+				if b, err := os.ReadFile(filepath.Join(dir, "launches")); err == nil && strings.Contains(string(b), "10.10.2.20:22") {
+					got = string(b)
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if !strings.Contains(got, "-p 10.10.2.20:22 -p 127.0.0.1:22") {
+				logOut, _ := os.ReadFile(filepath.Join(dir, "ssh-boot.log"))
+				t.Fatalf("deferred waiter did not launch dropbear on 10.10.2.20: launches=%q log=%s", got, logOut)
+			}
+			if logOut, _ := os.ReadFile(filepath.Join(dir, "ssh-boot.log")); strings.Contains(string(logOut), "not found") {
+				t.Fatalf("unexpected shell command error in ssh-boot.log:\n%s", logOut)
+			}
+		})
+	}
+}
+
 type hookedUploadWeb struct {
 	fakeWeb
 	onUpload func() error

@@ -25,8 +25,8 @@ async function loadSystemHelpers() {
           export const useCallback = (fn) => fn, useEffect = noop, useRef = () => ({ current: true }), useState = () => [null, noop]
           export const lazy = () => noop, Suspense = noop
           export const jsx = noop, jsxs = noop, Fragment = noop
-          export const api = noop, useRemote = noop, waitAndReload = noop
-          export const Activity = noop, Archive = noop, ArrowUpRight = noop, BookOpen = noop, ChevronRight = noop, Clock = noop, Cpu = noop, Download = noop, HardDrive = noop, HeartPulse = noop, Info = noop, Network = noop, Pin = noop, Plus = noop, RotateCcw = noop, Router = noop, ShieldCheck = noop, Trash2 = noop, Upload = noop
+          export const api = noop, formatApiError = (e) => String(e), useRemote = noop, waitAndReload = noop, waitForServerAndReload = () => noop
+          export const Activity = noop, Archive = noop, ArrowUpRight = noop, BookOpen = noop, ChevronRight = noop, Clock = noop, Cpu = noop, Download = noop, HardDrive = noop, HeartPulse = noop, Info = noop, Network = noop, Pin = noop, Plus = noop, Power = noop, RefreshCw = noop, RotateCcw = noop, Router = noop, ShieldCheck = noop, Trash2 = noop, Upload = noop
           export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Failure = noop, Facts = noop, Loader = noop, Meter = noop, Modal = noop, Password = noop, Selection = noop, Select = noop
           export const bytes = (n) => String(n ?? '—'), count = (n) => String(n ?? '0'), time = (v) => v ? 'T(' + v + ')' : '—', uptime = (s) => String(s), useAction = noop, useConsole = noop
           export const DiagnosticsCard = noop, UpdateCard = noop
@@ -318,7 +318,7 @@ test('USB backup helpers build distinct API path vs download URL and BackupCard 
             BookOpen = icon('BookOpen'), ChevronRight = icon('ChevronRight'), Clock = icon('Clock'),
             Cpu = icon('Cpu'), Download = icon('Download'), HardDrive = icon('HardDrive'),
             HeartPulse = icon('HeartPulse'), Info = icon('Info'), Network = icon('Network'),
-            Pin = icon('Pin'), Plus = icon('Plus'), RotateCcw = icon('RotateCcw'),
+            Pin = icon('Pin'), Plus = icon('Plus'), Power = icon('Power'), RefreshCw = icon('RefreshCw'), RotateCcw = icon('RotateCcw'),
             Router = icon('Router'), ShieldCheck = icon('ShieldCheck'), Trash2 = icon('Trash2'), Upload = icon('Upload')
         `,
         loader: 'js',
@@ -326,8 +326,10 @@ test('USB backup helpers build distinct API path vs download URL and BackupCard 
       build.onLoad({ filter: /^\.\/api$/, namespace: 'stub' }, () => ({
         contents: `
           export const api = (...args) => globalThis.__sysApi.api(...args)
+          export const formatApiError = (e) => String(e)
           export const useRemote = (path) => globalThis.__sysApi.useRemote(path)
           export const waitAndReload = () => {}
+          export const waitForServerAndReload = () => () => {}
         `,
         loader: 'js',
       }))

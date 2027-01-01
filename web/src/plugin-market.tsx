@@ -171,6 +171,7 @@ export function ReleaseModal({
   const [chainLabel, setChainLabel] = useState('')
   const [progress, setProgress] = useState<MarketProgress>()
   const [elapsedSec, setElapsedSec] = useState(0)
+  const [thirdPartyAck, setThirdPartyAck] = useState(false)
   const doInstallRef = useRef<
     (overridePkgId?: number, chainRuntimeRepo?: string, startPhase?: 'runtime' | 'target', resumeFromBg?: boolean) => Promise<void>
   >(async () => {})
@@ -324,6 +325,7 @@ export function ReleaseModal({
     setInstallError('')
     setRuntimeOutdated(undefined)
     setRelease(undefined)
+    setThirdPartyAck(false)
     try {
       const rel = await marketRelease(repo, { signal: controller.signal, refresh, includeRepo: !repoMetaTopicsKnown })
       if (reqIdRef.current !== reqId) return
@@ -428,7 +430,13 @@ export function ReleaseModal({
     archMatchedPkgs.length > 0 &&
     archMatchedPkgs.every((a) => a.fits_storage === false)
   const showSpaceCleanup = isSpaceShortageError(installError) || allArchOutOfSpace
-  const canInstall = canInstallMarketPackage(selectedPkg, effectiveStorage) && !installing && !backgroundInstalling
+  const isThirdParty = !isOfficialMarketRepo(repo)
+  const needsThirdPartyAck = isThirdParty && !installed
+  const canInstall =
+    canInstallMarketPackage(selectedPkg, effectiveStorage) &&
+    !installing &&
+    !backgroundInstalling &&
+    (!needsThirdPartyAck || thirdPartyAck)
   const pkgHint = release ? marketPackageHint(release, selectedPkg, effectiveStorage) : undefined
   const cancelLocked = progress?.phase === 'installing' || progress?.phase === 'done'
   const effectiveProgress = canceling && !cancelLocked
@@ -520,7 +528,7 @@ export function ReleaseModal({
   ) {
     const targetPkgId = overridePkgId ?? pkgId
     const targetAsset = pkgs.find((a) => a.id === targetPkgId)
-    if (!canInstallMarketPackage(targetAsset, effectiveStorage) || installing || (!resumeFromBg && backgroundInstalling)) return
+    if ((needsThirdPartyAck && !thirdPartyAck) || !canInstallMarketPackage(targetAsset, effectiveStorage) || installing || (!resumeFromBg && backgroundInstalling)) return
     const shouldChainRuntime = Boolean(chainRuntimeRepo && startPhase === 'runtime')
     const successMessage = installed
       ? `${name} 已更新，可在「已安装」中查看`
@@ -746,6 +754,7 @@ export function ReleaseModal({
               <div class="row wrap between rpkg-gap-sm">
                 <div class="row wrap rpkg-gap-xs">
                   <b>{repo}</b>
+                  <Badge tone={isThirdParty ? 'muted' : 'blue'}>{isThirdParty ? '第三方' : '官方'}</Badge>
                   <Badge tone="blue">{release.tag_name}</Badge>
                   {installed && (
                     <Badge tone="green">已安装 v{installed.manifest.version}</Badge>
@@ -968,6 +977,18 @@ export function ReleaseModal({
                 onSwitchLight={onSwitchRepo}
               />
             )}
+            {needsThirdPartyAck && pkgs.length > 0 && !installing && !backgroundInstalling && (
+              <label class="row tight" style={{ alignItems: 'flex-start', gap: '8px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={thirdPartyAck}
+                  onChange={(e) => setThirdPartyAck(e.currentTarget.checked)}
+                />
+                <small class="muted">
+                  我已知晓该插件由第三方仓库（{repo}）独立提供，与 ZTEPlus 官方无关，安全与合规责任由本人自负。
+                </small>
+              </label>
+            )}
             <div class="modal-foot">
               {installing ? (
                 <Button disabled={canceling || cancelLocked} onClick={() => void handleCancelDownload()}>
@@ -991,6 +1012,7 @@ export function ReleaseModal({
                     <button
                       type="button"
                       class="market-alt-link"
+                      disabled={needsThirdPartyAck && !thirdPartyAck}
                       onClick={() => {
                         setPkgId(standaloneAlt.id)
                         void doInstall(standaloneAlt.id)
@@ -1229,7 +1251,7 @@ export function Marketplace({
               aria-pressed={sourceFilter === 'community'}
               onClick={() => setSourceFilter('community')}
             >
-              社区插件{!isOnlineDemo && <> <span class="market-chip-count">{communityCount}</span></>}
+              社区插件 <span class="market-chip-count">{isOnlineDemo ? '安装后可见' : communityCount}</span>
             </button>
           </div>
           {availableCategories.length > 0 && (
@@ -1254,6 +1276,11 @@ export function Marketplace({
                 </button>
               ))}
             </div>
+          )}
+          {sourceFilter === 'community' && !isOnlineDemo && (
+            <small class="muted">
+              社区插件由第三方开发者在 GitHub 独立维护，非 ZTEPlus 官方出品。本页面仅按公开标签索引，不对其内容、安全性与合规性背书，请自行甄别。
+            </small>
           )}
         </div>
       )}
@@ -1364,16 +1391,14 @@ export function Marketplace({
                     </h2>
                     {owner && <span class="market-author">by {owner}</span>}
                   </div>
-                  {(official || installed) && (
-                    <div class="market-card-badges">
-                      {official && <Badge tone="blue">官方</Badge>}
-                      {installed && (
-                        <Badge tone="green" title={`当前已安装 v${installed.manifest.version}`}>
-                          已安装
-                        </Badge>
-                      )}
-                    </div>
-                  )}
+                  <div class="market-card-badges">
+                    <Badge tone={official ? 'blue' : 'muted'}>{official ? '官方' : '第三方'}</Badge>
+                    {installed && (
+                      <Badge tone="green" title={`当前已安装 v${installed.manifest.version}`}>
+                        已安装
+                      </Badge>
+                    )}
+                  </div>
                 </div>
 
                 <div class="rpkg-card-body">

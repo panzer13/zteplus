@@ -481,6 +481,17 @@ func (m *Manager) IsVolumeEjecting(volID string) bool {
 	return m.ejectingVolumes[volID]
 }
 
+func (m *Manager) usbDataDirStillValidLocked(p *managedPlugin, mnt, vid string, ro, present bool) bool {
+	if p == nil || p.usbDataVolID == "" || p.usbDataDir == "" {
+		return true
+	}
+	if !present || ro || mnt == "" || vid == "" || vid != p.usbDataVolID {
+		return false
+	}
+	expected := filepath.Join(filepath.Clean(mnt), "plugin-data", p.rec.ID)
+	return filepath.Clean(p.usbDataDir) == expected
+}
+
 func (m *Manager) pluginActiveDepUsesUSBVolumeLocked(p *managedPlugin, volID, mountPoint string) bool {
 	if p == nil || (p.proc == nil && p.startDone == nil) {
 		return false
@@ -1465,8 +1476,8 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	// ExtractWithOptions enforces the real expansion against the remaining budget.
 	if !inPlace && budget < needed {
 		if isUSB {
-			return Item{}, fmt.Errorf("%w: USB 可用空间不足（当前可用 %.1f MiB，本次需约 %.1f MiB，安全底线 %.1f MiB）",
-				ErrSpace, float64(max(free, 0))/(1024*1024), float64(needed)/(1024*1024), float64(floor)/(1024*1024))
+			return Item{}, newSpaceErrorf("USB 可用空间不足，已拒绝写入（当前可用 %.1f MiB，本次需约 %.1f MiB，安全底线 %.1f MiB）",
+				float64(max(free, 0))/(1024*1024), float64(needed)/(1024*1024), float64(floor)/(1024*1024))
 		}
 		return Item{}, formatSpaceError(free, needed, floor)
 	}
@@ -1722,7 +1733,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		// M8: re-verify 64 MiB free space floor AFTER extraction and BEFORE committing slot swap.
 		freeAfter, ferr := m.o.USBFree(usbMount)
 		if ferr != nil || freeAfter < USBFloorBytes {
-			return failInPlace(fmt.Errorf("%w: 解压后 USB 可用空间不足 64 MiB 安全底线", ErrSpace))
+			return failInPlace(newSpaceErrorf("USB 可用空间不足，解压后低于 64 MiB 安全底线，已中止写入"))
 		}
 		if err := usbPluginRoot.Mkdir("data", 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 			return failInPlace(err)
@@ -2935,12 +2946,15 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		p.state, p.lastErr = "failed", err.Error()
 		return err
 	}
-	var entryPath string
+	depDigest := m.execCacheDigestFromPath(depBin)
+	m.pinCacheDigestLocked(depDigest)
+	var entryPath, entryDigest string
 	if isUSBRecord(p.rec) && (!dirs.execCapable || p.rec.Manifest.EntryMode == rpkg.EntryModeXZRuntime) {
-		entryPath, _, err = m.stageUSBExecPathLocked(ctx, p.rec, p.rec.Manifest.Entry, p.rec.Manifest.EntryMode)
+		entryPath, entryDigest, err = m.stageUSBExecPathLocked(ctx, p.rec, p.rec.Manifest.Entry, p.rec.Manifest.EntryMode)
 	} else {
-		entryPath, _, err = m.resolveExecPathLocked(ctx, dirs.pkgDir, p.rec.Manifest.Entry, p.rec.Manifest.EntryMode, dirs.execCapable)
+		entryPath, entryDigest, err = m.resolveExecPathLocked(ctx, dirs.pkgDir, p.rec.Manifest.Entry, p.rec.Manifest.EntryMode, dirs.execCapable)
 	}
+	m.unpinCacheDigestLocked(depDigest)
 	if err != nil {
 		p.state, p.lastErr = "failed", err.Error()
 		return err
@@ -2981,7 +2995,8 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 			return fmt.Errorf("插件监听端口不可用: %w", err)
 		}
 	}
-	rp, err := startProcessEntry(p.rec.Manifest, entryPath, vars, p.logs, m.o.DisableCgroup)
+	poolCeilingMB := hostPluginMemoryCeilingMB(m.o.HWTier, m.o.HostRAMMB)
+	rp, err := startProcessEntry(p.rec.Manifest, entryPath, vars, p.logs, poolCeilingMB, m.o.DisableCgroup)
 	if err != nil {
 		if p.notifyToken != "" {
 			m.notify.revoke(p.notifyToken)
@@ -2993,6 +3008,7 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 	}
 	p.gen++
 	p.proc, p.ports, p.depDir, p.depBin = rp, ap, depDir, depBin
+	p.entryXZDigest = entryDigest
 	p.usbDataDir, p.usbDataVolID = usbDataDir, usbDataVolID
 	p.healthFails, p.healthState, p.healthProbing = 0, "", false
 	p.runtimeSummary = nil
@@ -3241,6 +3257,10 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 	}
 	var netDownPath, stopHookPath string
 	var pinnedDigests []string
+	if depDig := m.execCacheDigestFromPath(depBin); depDig != "" && (runNetDown || runStopHook) {
+		m.pinCacheDigestLocked(depDig)
+		pinnedDigests = append(pinnedDigests, depDig)
+	}
 	if runNetDown {
 		if dirs.execCapable {
 			netDownPath = filepath.Join(dirs.pkgDir, filepath.FromSlash(manifest.Network.NetDown))
@@ -3969,7 +3989,8 @@ func (m *Manager) Tick(ctx context.Context) {
 			if !known {
 				continue
 			}
-			usbOK := present && !ro && mnt != "" && vid != "" && vid == depVolID
+			usbOK := present && !ro && mnt != "" && vid != "" && vid == depVolID &&
+				m.usbDataDirStillValidLocked(p, mnt, vid, ro, present)
 			if !usbOK {
 				if p.proc != nil || p.startDone != nil || p.state == "running" || p.state == "starting" || p.state == "backoff" {
 					_ = m.stopLocked(ctx, p)
@@ -4040,6 +4061,31 @@ func (m *Manager) Tick(ctx context.Context) {
 					m.publishLocked()
 				}(id, p, depVolID)
 				continue
+			}
+		}
+		if !isUSBRecord(p.rec) && depVolID == "" && p.usbDataVolID != "" && p.usbDataDir != "" &&
+			(p.proc != nil || p.startDone != nil || p.state == "running" || p.state == "starting") {
+			mnt, vid, _, ro, present, known := m.probeUSBVolumeLocked(false)
+			if known && !m.usbDataDirStillValidLocked(p, mnt, vid, ro, present) {
+				if err := m.stopLocked(ctx, p); err != nil {
+					if m.plugins[id] != p {
+						continue
+					}
+					p.lastErr = "USB 异常断开，停止插件失败，稍后重试: " + err.Error()
+					p.etag = newNonce()
+					changed = true
+					continue
+				}
+				if m.plugins[id] != p {
+					continue
+				}
+				p.crashes = nil
+				p.retryAt = time.Time{}
+				p.state = "usb_detached"
+				p.lastErr = ""
+				p.etag = newNonce()
+				changed = true
+				m.emitEvent("plugin.usb_detached", "success")
 			}
 		}
 		if p.state == "usb_detached" && !isUSBRecord(p.rec) && depVolID == "" {
@@ -4565,6 +4611,8 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 		m.mu.Unlock()
 		return ActionResult{}, depErr
 	}
+	depDigest := m.execCacheDigestFromPath(depBin)
+	m.pinCacheDigestLocked(depDigest)
 	// H7: also account for an optional USB runtime volume actually resolved for a flash plugin action.
 	actionVolID := volID
 	if actionVolID == "" && manifest.RequiresPkg != nil && manifest.RequiresPkg.Optional && depDir != "" {
@@ -4580,6 +4628,7 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 			var rerr error
 			cmdPath, cacheDigest, rerr = m.stageUSBExecPathLocked(ctx, p.rec, spec.Command, "")
 			if rerr != nil {
+				m.unpinCacheDigestLocked(depDigest)
 				m.mu.Unlock()
 				return ActionResult{}, rerr
 			}
@@ -4591,6 +4640,7 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 		var rerr error
 		cmdPath, cacheDigest, rerr = m.resolveExecPathLocked(ctx, dirs.pkgDir, spec.Command, "", false)
 		if rerr != nil {
+			m.unpinCacheDigestLocked(depDigest)
 			m.mu.Unlock()
 			return ActionResult{}, rerr
 		}
@@ -4620,6 +4670,7 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 		}
 		m.mu.Lock()
 		m.unpinCacheDigestLocked(cacheDigest)
+		m.unpinCacheDigestLocked(depDigest)
 		if m.activeActions[id] <= 1 {
 			delete(m.activeActions, id)
 		} else {

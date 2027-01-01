@@ -185,6 +185,7 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 BASE=/Plugin/ssh32
 LOG=/var/log/ssh-boot.log
 PIDFILE=/var/run/dropbear.pid
+WAITFILE=/var/run/ssh32-wait
 WATCHFILE=/var/run/ssh32-watch
 IPFILE=/var/run/ssh32-ip
 LOCKDIR=/var/run/ssh32.lock
@@ -258,6 +259,14 @@ release_lock() {
     rm -rf "$LOCKDIR" 2>/dev/null
 }
 
+check_waiter() {
+    if [ "$(cat "$WAITFILE" 2>/dev/null)" != "$1" ] ||
+       [ ! -x "$BASE/dropbear" ] || [ ! -s "$BASE/dbd/authorized_keys" ]; then
+        return 1
+    fi
+    return 0
+}
+
 check_watcher() {
     if [ "$(cat "$WATCHFILE" 2>/dev/null)" != "$1" ] ||
        [ ! -x "$BASE/dropbear" ] || [ ! -s "$BASE/dbd/authorized_keys" ]; then
@@ -313,6 +322,18 @@ spawn_watcher() {
     (/bin/sh "$BASE/start.sh" --watch-lan "$$" "$1" </dev/null >>"$LOG" 2>&1 &)
 }
 
+running() {
+    if [ -r "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE" 2>/dev/null)
+        is_dropbear_pid "$pid" && return 0
+    fi
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        is_dropbear_pid "$pid" && return 0
+    done
+    return 1
+}
+
 if [ "$1" = "--watch-lan" ]; then
     TOKEN="$2"
     BOUND="$3"
@@ -343,17 +364,33 @@ if [ "$1" = "--watch-lan" ]; then
     exit 0
 fi
 
-running() {
-    if [ -r "$PIDFILE" ]; then
-        pid=$(cat "$PIDFILE" 2>/dev/null)
-        is_dropbear_pid "$pid" && return 0
-    fi
-    for p in /proc/[0-9]*; do
-        pid=${p#/proc/}
-        is_dropbear_pid "$pid" && return 0
-    done
-    return 1
-}
+if [ "$1" = "--wait-lan" ]; then
+    TOKEN="$2"
+    {
+        WAIT=0
+        LANIP=""
+        while [ "$WAIT" -lt 90 ]; do
+            check_waiter "$TOKEN" || exit 0
+            running && exit 0
+            LANIP=$(detect_lan_ip)
+            [ -n "$LANIP" ] && break
+            WAIT=$((WAIT + 1))
+            sleep 2
+        done
+        if acquire_lock; then
+            if check_waiter "$TOKEN" && ! running; then
+                [ -n "$LANIP" ] || { LANIP=192.168.5.1; echo "dropbear: fallback $LANIP"; }
+                rm -f "$WAITFILE"
+                start_dropbear "$LANIP"
+                spawn_watcher "$LANIP"
+            elif [ "$(cat "$WAITFILE" 2>/dev/null)" = "$TOKEN" ]; then
+                rm -f "$WAITFILE"
+            fi
+            release_lock
+        fi
+    } >>"$LOG" 2>&1
+    exit 0
+fi
 
 sync_dev_nodes() (
     src_dir="$1"
@@ -416,6 +453,7 @@ sync_dev_nodes() (
     chmod 600 "$BASE/host_ed25519" 2>/dev/null
 
     if acquire_lock; then
+        rm -f "$WAITFILE"
         if running; then
             CUR=$(detect_lan_ip)
             OLDIP=$(cat "$IPFILE" 2>/dev/null)
@@ -428,17 +466,15 @@ sync_dev_nodes() (
                 echo "dropbear: already running"
             fi
         else
-            WAIT=0
-            LANIP=""
-            while [ "$WAIT" -lt 60 ]; do
-                LANIP=$(detect_lan_ip)
-                [ -n "$LANIP" ] && break
-                WAIT=$((WAIT + 1))
-                sleep 1
-            done
-            [ -n "$LANIP" ] || LANIP=192.168.5.1
-            start_dropbear "$LANIP"
-            spawn_watcher "$LANIP"
+            LANIP=$(detect_lan_ip)
+            if [ -n "$LANIP" ]; then
+                start_dropbear "$LANIP"
+                spawn_watcher "$LANIP"
+            else
+                echo "$$" >"$WAITFILE" 2>/dev/null
+                echo "dropbear: deferring start until br0 has IPv4"
+                (/bin/sh "$BASE/start.sh" --wait-lan "$$" </dev/null >>"$LOG" 2>&1 &)
+            fi
         fi
         release_lock
     else
@@ -470,7 +506,7 @@ while ! mkdir "$LOCKDIR" 2>/dev/null; do
     sleep 1
 done
 echo "$$" >"$LOCKDIR/pid" 2>/dev/null
-rm -f /var/run/ssh32-watch /var/run/ssh32-ip
+rm -f /var/run/ssh32-watch /var/run/ssh32-wait /var/run/ssh32-ip
 
 is_dropbear_pid() {
     p="$1"

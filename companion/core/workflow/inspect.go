@@ -36,6 +36,7 @@ type InspectResult struct {
 	Host              string              `json:"host"`
 	ProfileID         string              `json:"profile_id"`
 	SupportTier       string              `json:"support_tier,omitempty"`
+	Unregistered      bool                `json:"unregistered,omitempty"`
 	Model             string              `json:"model"`
 	Firmware          string              `json:"firmware"`
 	Hardware          string              `json:"hardware"`
@@ -149,14 +150,17 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 	if err != nil {
 		return nil, err
 	}
+	profileMatched := !autoProfile
 	res := &InspectResult{
-		Host:        host,
-		ProfileID:   profile.ID,
-		SupportTier: profile.SupportTier(),
-		Model:       profile.DisplayName,
-		Ports:       []PortState{},
-		Warnings:    []string{},
-		Facts:       []SSHFact{},
+		Host:     host,
+		Ports:    []PortState{},
+		Warnings: []string{},
+		Facts:    []SSHFact{},
+	}
+	if !autoProfile {
+		res.ProfileID = profile.ID
+		res.SupportTier = profile.SupportTier()
+		res.Model = profile.DisplayName
 	}
 	Emit(emit, StepPreflight, TotalSteps, "开始检测", host, LevelInfo, 5)
 
@@ -239,6 +243,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 		LevelInfo, 30)
 
 	// 2) Collect overlapped stock web identity result.
+	webReportedModel := ""
 	if webCh != nil {
 		w := <-webCh
 		res.WebOK = w.ok
@@ -246,6 +251,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			res.WebDetail = w.detail
 		}
 		if w.ok {
+			webReportedModel = strings.TrimSpace(w.info.Model)
 			res.Model = firstNonEmpty(w.info.Model, res.Model)
 			res.Firmware = w.info.Firmware
 			res.Hardware = w.info.Hardware
@@ -260,6 +266,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			if autoProfile {
 				if matched, ok := ztecfg.ProfileByBoardOrModel(w.info.Model, ""); ok {
 					profile = matched
+					profileMatched = true
 					res.ProfileID = matched.ID
 					res.SupportTier = matched.SupportTier()
 				}
@@ -271,6 +278,8 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 
 	// 3) SSH facts. Skip dialing when a real TCP probe already confirmed port 22
 	// is closed, avoiding multi-second refused-port stalls on stock routers.
+	sshBoardType := ""
+	pinnedSSHVerified := false
 	if deps.Probe == nil && !res.SSH.Open {
 		res.SSH.Detail = "SSH 端口未开启"
 	} else {
@@ -301,46 +310,59 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 				liveBT := ""
 				if btOut, _, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
 					liveBT = strings.TrimSpace(btOut)
+					sshBoardType = liveBT
 				}
 				matched, ok := ztecfg.ProfileByBoardOrModel(modelHint, liveBT)
-				if !ok {
+				if !ok && !(res.WebOK && ztecfg.HasExplicitBoardCode(webReportedModel)) {
 					matched, ok = probeTransportProfile(ctx, tr, liveBT)
 				}
 				if ok {
 					profile = matched
+					profileMatched = true
 					res.ProfileID = matched.ID
 					res.SupportTier = matched.SupportTier()
-					if res.Model == "" || res.Model == ztecfg.DefaultProfiles()[0].DisplayName {
+					if res.Model == "" {
 						res.Model = matched.DisplayName
 					}
 				}
 			}
 			collectSSHFactsForProfile(ctx, tr, res, profile)
-			if autoProfile && res.ProfileID == ztecfg.DefaultProfiles()[0].ID {
-				boardType := ""
+			if sshBoardType == "" {
 				for _, f := range res.Facts {
 					if f.Name == "机型" {
-						boardType = f.Value
+						sshBoardType = strings.TrimSpace(f.Value)
 						break
 					}
 				}
-				if matched, ok := ztecfg.ProfileByBoardOrModel(res.Model, boardType); ok {
+			}
+			if autoProfile && !profileMatched {
+				if matched, ok := ztecfg.ProfileByBoardOrModel(res.Model, sshBoardType); ok {
 					profile = matched
+					profileMatched = true
 					res.ProfileID = matched.ID
 					res.SupportTier = matched.SupportTier()
-					if res.Model == "" || res.Model == ztecfg.DefaultProfiles()[0].DisplayName {
+					if res.Model == "" {
 						res.Model = matched.DisplayName
 					}
 				}
 			}
-			if profile.SupportsLitePlatform() {
-				collectLiteSSHFacts(ctx, tr, res)
-				sort.SliceStable(res.Facts, func(i, j int) bool { return res.Facts[i].Name < res.Facts[j].Name })
-			} else {
-				if profile.UsesQDUUAutostart() {
-					collectQDUUSSHFacts(ctx, tr, res)
-					sort.SliceStable(res.Facts, func(i, j int) bool { return res.Facts[i].Name < res.Facts[j].Name })
+			if !autoProfile && webReportedModel == "" && sshBoardType != "" && !profile.AcceptsBoardType(sshBoardType) {
+				if probed, ok := probeTransportProfile(ctx, tr, sshBoardType); ok && strings.EqualFold(probed.ID, profile.ID) {
+					pinnedSSHVerified = true
 				}
+			}
+			if profileMatched {
+				if profile.SupportsLitePlatform() {
+					collectLiteSSHFacts(ctx, tr, res)
+					sort.SliceStable(res.Facts, func(i, j int) bool { return res.Facts[i].Name < res.Facts[j].Name })
+				} else {
+					if profile.UsesQDUUAutostart() {
+						collectQDUUSSHFacts(ctx, tr, res)
+						sort.SliceStable(res.Facts, func(i, j int) bool { return res.Facts[i].Name < res.Facts[j].Name })
+					}
+					collectStockTuningInspect(ctx, tr, req, host, res)
+				}
+			} else if sshBoardType == "" && webReportedModel == "" {
 				collectStockTuningInspect(ctx, tr, req, host, res)
 			}
 		}
@@ -350,14 +372,10 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 		res.ZTEPlus.Version = res.RouterVersion(ctx, deps)
 	}
 
-	// 4) Firmware gate.
+	// 4) Firmware gate and profile registration status.
 	if res.Firmware == "" {
 		res.Warnings = append(res.Warnings,
 			"无法读取固件版本：请提供原厂管理员密码，或先固化 SSH 以便完整检测")
-	}
-	if res.Firmware != "" && !ztecfg.FirmwareSupported(res.Firmware, profile.FirmwareMin) {
-		res.Warnings = append(res.Warnings,
-			fmt.Sprintf("固件 %s 低于支持基线 %s", res.Firmware, firstNonEmpty(profile.FirmwareMin, ztecfg.FirmwareMin)))
 	}
 	if res.BadBlocks > MaxAllowedNANDBadBlocks {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %d 个 NAND 坏块（超过安全阈值 %d，闪存健康异常）", res.BadBlocks, MaxAllowedNANDBadBlocks))
@@ -370,15 +388,38 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			open++
 		}
 	}
-	res.SupportTier = profile.SupportTier()
-	if !profile.SupportsPluginPlatform() {
-		appendPluginPlatformNotice(res, profile)
-	}
-	if open > 0 {
-		if profile.SupportsPluginPlatform() || profile.SupportsLitePlatform() {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("仍有 %d 项静默升级开关开启（一键固化 SSH 会关闭）", open))
-		} else {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("仍有 %d 项静默升级开关开启（可在原厂后台关闭定时/自动升级）", open))
+	if profileMatched {
+		if !autoProfile && (res.WebOK || res.SSH.Authenticated) && !pinnedSSHVerified && isPinnedProfileUnregistered(profile, webReportedModel, sshBoardType) {
+			res.Unregistered = true
+			observed := firstNonEmpty(webReportedModel, sshBoardType)
+			res.Warnings = append(res.Warnings,
+				fmt.Sprintf("当前设备「%s」暂未登记在所选机型档案 %s 范围内（强行套用模式，写入前仍会强制校验原厂配置冷备，风险自负）",
+					observed, firstNonEmpty(profile.DisplayName, profile.ID)))
+		}
+		if res.Firmware != "" && !ztecfg.FirmwareSupported(res.Firmware, profile.FirmwareMin) {
+			res.Warnings = append(res.Warnings,
+				fmt.Sprintf("固件 %s 低于支持基线 %s", res.Firmware, firstNonEmpty(profile.FirmwareMin, ztecfg.FirmwareMin)))
+		}
+		res.SupportTier = profile.SupportTier()
+		if !profile.SupportsPluginPlatform() {
+			appendPluginPlatformNotice(res, profile)
+		}
+		if open > 0 {
+			if profile.SupportsPluginPlatform() || profile.SupportsLitePlatform() {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("仍有 %d 项静默升级开关开启（一键固化 SSH 会关闭）", open))
+			} else {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("仍有 %d 项静默升级开关开启（可在原厂后台关闭定时/自动升级）", open))
+			}
+		}
+	} else {
+		res.ProfileID = ""
+		res.SupportTier = ""
+		if res.WebOK || res.SSH.Authenticated {
+			if observed := firstNonEmpty(webReportedModel, sshBoardType); observed != "" {
+				res.Unregistered = true
+				res.Warnings = append(res.Warnings,
+					fmt.Sprintf("当前设备型号「%s」暂未登记适配，自动识别未套用其他机型档案；可导出脱敏排障报告提交适配，或由熟悉硬件的玩家在高级选项手动指定同平台档案并自行承担风险尝试", observed))
+			}
 		}
 	}
 
@@ -412,6 +453,15 @@ func PopulateInspectFromConfigBin(res *InspectResult, configBinPath, profileID s
 		profile = ztecfg.DefaultProfiles()[0]
 	}
 	if isAutoProfileID(profileID) {
+		if res.WebOK && ztecfg.HasExplicitBoardCode(res.Model) {
+			if _, ok := ztecfg.ProfileByBoardOrModel(res.Model, ""); !ok {
+				// Never let a generic fallback key re-label an explicitly
+				// reported unregistered board code (such as ZXSLC SR7115 or
+				// ZXHN E3630) in automatic detection mode.
+				collectConfigBinFacts(container.XML, profile, res)
+				return true
+			}
+		}
 		hintID := ""
 		defaultID := ztecfg.DefaultProfiles()[0].ID
 		defaultDisplay := ztecfg.DefaultProfiles()[0].DisplayName
@@ -424,21 +474,93 @@ func PopulateInspectFromConfigBin(res *InspectResult, configBinPath, profileID s
 				}
 			}
 		}
-		if matched, ok, _ := ResolveContainerProfile(hintID, container); ok {
-			profile = matched
-			res.ProfileID = matched.ID
-			if res.Model == "" || res.Model == defaultDisplay {
-				res.Model = matched.DisplayName
+		if matched, ok, fromKeyOnly := ResolveContainerProfile(hintID, container); ok {
+			unregWebModel := res.WebOK && ztecfg.HasModelIdentifier(res.Model)
+			if unregWebModel {
+				if _, webMatched := ztecfg.ProfileByBoardOrModel(res.Model, ""); webMatched {
+					unregWebModel = false
+				}
 			}
-			reconcileFirmwareWarning(res, matched)
+			if !fromKeyOnly || !unregWebModel {
+				profile = matched
+				res.ProfileID = matched.ID
+				res.Unregistered = false
+				clearUnregisteredWarnings(res)
+				if res.Model == "" || res.Model == defaultDisplay {
+					res.Model = matched.DisplayName
+				}
+				reconcileFirmwareWarning(res, matched)
+			}
 		}
 	}
-	res.SupportTier = profile.SupportTier()
-	if !profile.SupportsPluginPlatform() {
-		appendPluginPlatformNotice(res, profile)
+	if res.ProfileID != "" || !isAutoProfileID(profileID) {
+		res.SupportTier = profile.SupportTier()
+		if !profile.SupportsPluginPlatform() {
+			appendPluginPlatformNotice(res, profile)
+		}
 	}
 	collectConfigBinFacts(container.XML, profile, res)
 	return true
+}
+
+func isPinnedProfileUnregistered(profile ztecfg.DeviceProfile, webModel, liveBT string) bool {
+	webModel = strings.TrimSpace(webModel)
+	liveBT = strings.TrimSpace(liveBT)
+	if webModel == "" && liveBT == "" {
+		return false
+	}
+	if webModel != "" {
+		if _, ok := ztecfg.ProfileByBoardOrModel(webModel, liveBT); ok {
+			// Either matches the pinned profile (normal) or matches another
+			// known registered profile (handled as a hard conflict elsewhere).
+			return false
+		}
+		if profile.AcceptsSharedDevInfo(webModel) {
+			return false
+		}
+		if !ztecfg.HasExplicitBoardCode(webModel) && liveBT != "" && profile.AcceptsBoardType(liveBT) {
+			return false
+		}
+		return true
+	}
+	if profile.AcceptsBoardType(liveBT) {
+		return false
+	}
+	if _, ok := ztecfg.ProfileByBoardOrModel("", liveBT); ok {
+		return false
+	}
+	return true
+}
+
+// ReconcileInspectProfile applies a verified registered DeviceProfile onto an
+// InspectResult (used when a device's stock Web model string is generic such as
+// "ZTE Router" and identity was previously verified via same-device config.bin).
+func ReconcileInspectProfile(res *InspectResult, profile ztecfg.DeviceProfile) {
+	if res == nil {
+		return
+	}
+	res.ProfileID = profile.ID
+	res.SupportTier = profile.SupportTier()
+	res.Unregistered = false
+	clearUnregisteredWarnings(res)
+	reconcileFirmwareWarning(res, profile)
+	if !profile.SupportsPluginPlatform() {
+		appendPluginPlatformNotice(res, profile)
+	}
+}
+
+func clearUnregisteredWarnings(res *InspectResult) {
+	if res == nil || len(res.Warnings) == 0 {
+		return
+	}
+	filtered := make([]string, 0, len(res.Warnings))
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "暂未登记适配") {
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	res.Warnings = filtered
 }
 
 func appendPluginPlatformNotice(res *InspectResult, profile ztecfg.DeviceProfile) {

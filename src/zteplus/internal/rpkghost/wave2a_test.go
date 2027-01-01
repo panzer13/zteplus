@@ -3355,3 +3355,310 @@ func TestUSBProbeLatchBeforeFirstTick(t *testing.T) {
 		t.Fatal("local latch masked external rebind")
 	}
 }
+
+func TestUSBExecCachePressureEvictsStoppedAndFormatsErrors(t *testing.T) {
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz binary not available")
+	}
+	const volID = "ab12cd34ef567890ab12cd34ef567890"
+	usbMount := t.TempDir()
+	writeTestVolumeMarker(t, usbMount, volID)
+	usb := &mockUSBState{
+		mountPoint:  usbMount,
+		volumeID:    volID,
+		execCapable: false,
+		freeBytes:   256 << 20,
+	}
+	m, err := New(Options{
+		Root:              t.TempDir(),
+		Runtime:           t.TempDir(),
+		LANIP:             netip.MustParseAddr("127.0.0.1"),
+		MaxExecCacheBytes: 12000,
+		Free:              func(string) (int64, error) { return 64 << 20, nil },
+		USBFree:           usb.free,
+		USBActiveVolume:   usb.active,
+		DisableCgroup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	makeXZScript := func(tag string, pad int) string {
+		return "#!/bin/sh\n# " + tag + " " + strings.Repeat("X", pad) + "\nexec sleep 30\n"
+	}
+	pkgA := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-a", Name: "USB A", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+		Entry: "bin/run.sh", EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{"bin/run.sh": makeXZScript("A", 8000)}, true)
+	pkgB := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-b", Name: "USB B", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+		Entry: "bin/run.sh", EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{"bin/run.sh": makeXZScript("B", 8000)}, true)
+	pkgC := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-c", Name: "USB C", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+		Entry: "bin/run.sh", EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{"bin/run.sh": makeXZScript("C", 16000)}, true)
+
+	for _, raw := range [][]byte{pkgA, pkgB, pkgC} {
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(raw), int64(len(raw)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatalf("install USB plugin: %v", err)
+		}
+	}
+
+	// 1. Start usb-a (~8 KiB in 12 KiB budget).
+	if _, err := m.Start(t.Context(), "usb-a"); err != nil {
+		t.Fatalf("start usb-a: %v", err)
+	}
+	digA := m.plugins["usb-a"].rec.EntrySHA256
+	cacheDirA := filepath.Join(m.execCacheRoot(), digA)
+	if _, serr := os.Stat(cacheDirA); serr != nil {
+		t.Fatalf("expected usb-a entry cached at %s: %v", cacheDirA, serr)
+	}
+
+	// 2. While usb-a is running, usb-b (~8 KiB) exceeds remaining budget -> clear exec-cache error (NOT flash error)
+	// and usb-a's cached binary must remain intact.
+	if _, err := m.Start(t.Context(), "usb-b"); !errors.Is(err, ErrSpace) {
+		t.Fatalf("start usb-b while usb-a running got %v, want ErrSpace", err)
+	} else {
+		msg := err.Error()
+		if strings.Contains(msg, "可用闪存空间不足") {
+			t.Fatalf("exec-cache error must not blame flash: %s", msg)
+		}
+		if !strings.Contains(msg, "内存执行缓存") || !strings.Contains(msg, "请停止其他插件释放缓存") {
+			t.Fatalf("unexpected exec-cache overflow error: %s", msg)
+		}
+	}
+	if _, serr := os.Stat(cacheDirA); serr != nil {
+		t.Fatalf("running usb-a cache evicted unexpectedly: %v", serr)
+	}
+
+	// 3. Stop usb-a, then start usb-b -> pressure eviction reclaims stopped usb-a cache and usb-b succeeds!
+	if _, err := m.Stop(t.Context(), "usb-a", false); err != nil {
+		t.Fatalf("stop usb-a: %v", err)
+	}
+	if _, err := m.Start(t.Context(), "usb-b"); err != nil {
+		t.Fatalf("start usb-b after stopping usb-a should evict stopped cache and succeed, got: %v", err)
+	}
+	if _, serr := os.Stat(cacheDirA); !os.IsNotExist(serr) {
+		t.Fatalf("expected stopped usb-a cache %s evicted under pressure, stat err=%v", cacheDirA, serr)
+	}
+
+	// 4. Stop usb-b and start oversized usb-c (>12 KiB single-machine cap) -> evicts usb-b, then reports single-cap error.
+	if _, err := m.Stop(t.Context(), "usb-b", false); err != nil {
+		t.Fatalf("stop usb-b: %v", err)
+	}
+	if _, err := m.Start(t.Context(), "usb-c"); !errors.Is(err, ErrSpace) {
+		t.Fatalf("start oversized usb-c got %v, want ErrSpace", err)
+	} else {
+		msg := err.Error()
+		if strings.Contains(msg, "可用闪存空间不足") {
+			t.Fatalf("single-cap exec-cache error must not blame flash: %s", msg)
+		}
+		if !strings.Contains(msg, "超出单机上限") || !strings.Contains(msg, "xz_runtime") {
+			t.Fatalf("unexpected single-cap error message: %s", msg)
+		}
+	}
+
+	// 5. Verify depBin stays pinned when consumer entry staging triggers pressure eviction of a stopped plugin.
+	rtPkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "rt-dep", Name: "RT Dep", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindRuntime,
+		Entry: "bin/rt.sh", EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{"bin/rt.sh": "#!/bin/sh\n# " + strings.Repeat("R", 4500) + "\necho dep-ok\n"}, true)
+	consumerPkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-cons", Name: "USB Consumer", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+		Entry: "bin/run.sh", EntryMode: rpkg.EntryModeXZRuntime,
+		RequiresPkg: &rpkg.PackageDependency{ID: "rt-dep", MinVersion: "1.0.0"},
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\n# " + strings.Repeat("U", 4500) + "\n[ -x \"$RPKG_DEP_BIN\" ] || exit 42\nexec sleep 30\n"}, true)
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(rtPkg), int64(len(rtPkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+		t.Fatalf("install rt-dep: %v", err)
+	}
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(consumerPkg), int64(len(consumerPkg)), nil, "", 0, InstallOptions{Storage: StorageUSB, CheckDeps: true}); err != nil {
+		t.Fatalf("install usb-cons: %v", err)
+	}
+	// Warm usb-a (~8 KiB) then stop it so cache holds ~8 KiB.
+	// Starting usb-cons stages rt-dep (~4.5 KiB -> triggers eviction of usb-a) then stages usb-cons (~4.5 KiB).
+	// Also test exact pressure during consumer staging: warm a 5.5 KiB stopped plugin, then start usb-cons:
+	// rt-dep (~4.5 KiB) fits alongside stale (10 KiB <= 12 KiB), then usb-cons (~4.5 KiB) overflows 12 KiB,
+	// forcing pressure eviction while rt-dep MUST remain pinned!
+	stalePkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-stale", Name: "USB Stale", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+		Entry: "bin/run.sh", EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{"bin/run.sh": makeXZScript("S", 5500)}, true)
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(stalePkg), int64(len(stalePkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+		t.Fatalf("install usb-stale: %v", err)
+	}
+	if _, err := m.Start(t.Context(), "usb-stale"); err != nil {
+		t.Fatalf("start usb-stale: %v", err)
+	}
+	if _, err := m.Stop(t.Context(), "usb-stale", false); err != nil {
+		t.Fatalf("stop usb-stale: %v", err)
+	}
+	if _, err := m.Start(t.Context(), "usb-cons"); err != nil {
+		t.Fatalf("start usb-cons should evict usb-stale while preserving pinned rt-dep, got: %v", err)
+	}
+	digDep := m.plugins["rt-dep"].rec.EntrySHA256
+	if _, serr := os.Stat(filepath.Join(m.execCacheRoot(), digDep, "rt.sh")); serr != nil {
+		t.Fatalf("pinned depBin was evicted during consumer start: %v", serr)
+	}
+
+	// 6. When tmpfs headroom (free - 8 MiB) is tighter than maxBudget, overflow error blames tmpfs rather than flash.
+	tmpfsLimitedPkgDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmpfsLimitedPkgDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawBin := filepath.Join(tmpfsLimitedPkgDir, "bin", "big")
+	if err := os.WriteFile(rawBin, bytes.Repeat([]byte("Z"), 6000), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, xerr := exec.Command("xz", "-z", rawBin).CombinedOutput(); xerr != nil {
+		t.Fatalf("xz failed: %v (%s)", xerr, out)
+	}
+	_, _, err = resolveEntryExecPathBudget(t.Context(), tmpfsLimitedPkgDir, "bin/big", rpkg.EntryModeXZRuntime,
+		filepath.Join(t.TempDir(), ".exec-cache"), true, 48<<20,
+		func(string) (int64, error) { return execCacheHeadroomBytes + 2048, nil })
+	if !errors.Is(err, ErrSpace) {
+		t.Fatalf("tmpfs-limited decompress got %v, want ErrSpace", err)
+	}
+	if strings.Contains(err.Error(), "可用闪存空间不足") || !strings.Contains(err.Error(), "tmpfs") {
+		t.Fatalf("tmpfs-limited error should blame tmpfs instead of flash, got: %v", err)
+	}
+}
+
+func TestTickStopsAndRecoversFlashPluginOnUnexpectedUSBDropReadOnlyAndRemount(t *testing.T) {
+	mntA := t.TempDir()
+	mntB := t.TempDir()
+	const volID = "78787878787878787878787878787878"
+	writeTestVolumeMarker(t, mntA, volID)
+	writeTestVolumeMarker(t, mntB, volID)
+
+	var probeMu sync.Mutex
+	curMnt := mntA
+	curVol := volID
+	curRO := false
+	curPresent := true
+
+	m, err := New(Options{
+		Root:    t.TempDir(),
+		Runtime: t.TempDir(),
+		LANIP:   netip.MustParseAddr("127.0.0.1"),
+		USBVolumeProbe: func(bool) (string, string, bool, bool, bool, bool) {
+			probeMu.Lock()
+			defer probeMu.Unlock()
+			return curMnt, curVol, true, curRO, curPresent, true
+		},
+		USBFree:       func(string) (int64, error) { return 256 << 20, nil },
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:   1,
+		ID:       "flash-usb-data",
+		Requires: &rpkg.Requirements{Storage: rpkg.StorageUSBPreferred},
+		Name:     "Flash USB Data",
+		Version:  "1.0.0",
+		Arch:     rpkg.ArchAny,
+		Kind:     rpkg.KindService,
+		Entry:    "bin/run.sh",
+	}, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s' \"$RPKG_USB_DATA_DIR\" > \"$RPKG_DATA_DIR/last-usb-dir\"\nexec sleep 30\n",
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(t.Context(), "flash-usb-data"); err != nil {
+		t.Fatal(err)
+	}
+
+	markerFile := filepath.Join(m.dataDir("flash-usb-data"), "last-usb-dir")
+	wantDirA := filepath.Join(mntA, "plugin-data", "flash-usb-data")
+	waitForCondition(t, 2*time.Second, "initial RPKG_USB_DATA_DIR written (mntA)", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		return rerr == nil && string(b) == wantDirA
+	})
+
+	// 1. Volume remounts at a new path (mntB) with the same volume ID:
+	// Tick must stop the stale-path process and restart it onto mntB.
+	probeMu.Lock()
+	curMnt = mntB
+	probeMu.Unlock()
+	m.Tick(t.Context())
+	wantDirB := filepath.Join(mntB, "plugin-data", "flash-usb-data")
+	waitForCondition(t, 3*time.Second, "restarted onto remounted path (mntB)", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		return rerr == nil && string(b) == wantDirB
+	})
+
+	// 2. Volume turns read-only: Tick must stop it and recover cleanly without RPKG_USB_DATA_DIR.
+	probeMu.Lock()
+	curRO = true
+	probeMu.Unlock()
+	m.Tick(t.Context())
+	waitForCondition(t, 3*time.Second, "recovered without RPKG_USB_DATA_DIR after RO", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		it, ok := findItem(t, m, "flash-usb-data")
+		return rerr == nil && string(b) == "" && ok && it.Running
+	})
+
+	// 3. Reattach writable mntA, restart onto mntA, then simulate unexpected physical unplug.
+	probeMu.Lock()
+	curMnt, curRO, curPresent = mntA, false, true
+	probeMu.Unlock()
+	if _, err := m.Restart(t.Context(), "flash-usb-data"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, "re-bound to mntA", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		return rerr == nil && string(b) == wantDirA
+	})
+	probeMu.Lock()
+	curMnt, curVol, curPresent = "", "", false
+	probeMu.Unlock()
+	m.Tick(t.Context())
+	waitForCondition(t, 3*time.Second, "recovered without RPKG_USB_DATA_DIR after unexpected unplug", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		it, ok := findItem(t, m, "flash-usb-data")
+		return rerr == nil && string(b) == "" && ok && it.Running
+	})
+}
+
+func TestHostPluginMemoryCeilingAndClamp(t *testing.T) {
+	cases := []struct {
+		tier     string
+		ramMB    int
+		declared int
+		wantPool int
+		wantEff  int
+	}{
+		{"compact", 256, 512, 64, 64},
+		{"compact", 256, 32, 64, 32},
+		{"standard", 512, 512, 160, 160},
+		{"standard", 512, 128, 160, 128},
+		{"standard", 512, 0, 160, 32},
+		{"pro", 1024, 512, 384, 384},
+		{"pro", 1024, 256, 384, 256},
+		{"ultra", 2048, 512, 512, 512},
+		{"compact", 0, 256, 64, 64},
+		{"standard", 0, 256, 160, 160},
+	}
+	for _, tc := range cases {
+		pool := hostPluginMemoryCeilingMB(tc.tier, tc.ramMB)
+		if pool != tc.wantPool {
+			t.Errorf("hostPluginMemoryCeilingMB(%q, %d) = %d, want %d", tc.tier, tc.ramMB, pool, tc.wantPool)
+		}
+		eff := clampPluginMemoryMB(tc.declared, pool)
+		if eff != tc.wantEff {
+			t.Errorf("clampPluginMemoryMB(%d, %d) = %d, want %d", tc.declared, pool, eff, tc.wantEff)
+		}
+	}
+}
